@@ -1,0 +1,289 @@
+mod util
+
+;; ── Magazyn danych ───────────────────────────────────────────────────────────
+;; Dane LegendaryOS AI leżą w katalogu użytkownika (domyślnie ~/.local/share/legendaryos-ai, nadpisuje go LAI_DATA_DIR):
+;; jeden plik na tabelę (`messages.tsv`, `memories.tsv` …). Wiersz = jedna linia: id i pola rozdzielone tabulatorem,
+;; znaki \ \n \t w polach są zapisane jako \\ \n \t. Nowe wiersze dopisuje się na końcu pliku, zmiany i usunięcia
+;; przepisują plik przez plik tymczasowy + mv (atomowo), więc awaria w trakcie zapisu nie psuje bazy.
+;; Pliki mają tryb 0600, katalog 0700.
+
+pub struct Row is
+    pub id: int
+    pub f: [string]
+end
+
+pub struct Table is
+    pub name: string
+    pub path: string
+    pub rows: [Row]
+    pub next: int
+end
+
+pub fn data_dir() -> string is
+    let o: string = env_get("LAI_DATA_DIR")
+    if o != "" is return o end
+    let x: string = env_get("XDG_DATA_HOME")
+    if x != "" is return x + "/legendaryos-ai" end
+    return util::home() + "/.local/share/legendaryos-ai"
+end
+
+pub fn config_dir() -> string is
+    let x: string = env_get("XDG_CONFIG_HOME")
+    if x != "" is return x + "/legendaryos-ai" end
+    return util::home() + "/.config/legendaryos-ai"
+end
+
+pub fn ensure_dirs() is
+    util::run("mkdir -p " + util::sq(data_dir()) + " && chmod 700 " + util::sq(data_dir()))
+    util::run("mkdir -p " + util::sq(config_dir()) + " && chmod 700 " + util::sq(config_dir()))
+end
+
+;; ── Kodowanie pola ───────────────────────────────────────────────────────────
+
+pub fn enc(s: string) -> string is
+    let n: int = string_len(s)
+    let mut out: string = ""
+    let mut start: int = 0
+    let mut i: int = 0
+    while i < n is
+        let b: int = byte_at(s, i)
+        if b == 92 || b == 10 || b == 9 || b == 13 is
+            out = out + string_slice(s, start, i)
+            if b == 92 is
+                out = out + "\\\\"
+            else if b == 10 is
+                out = out + "\\n"
+            else if b == 9 is
+                out = out + "\\t"
+            end
+            start = i + 1
+        end
+        i += 1
+    end
+    return out + string_slice(s, start, n)
+end
+
+pub fn dec(s: string) -> string is
+    if string_find(s, "\\") < 0 is return s end
+    let n: int = string_len(s)
+    let mut out: string = ""
+    let mut start: int = 0
+    let mut i: int = 0
+    while i < n is
+        if string_at(s, i) == "\\" && i + 1 < n is
+            out = out + string_slice(s, start, i)
+            let e: string = string_at(s, i + 1)
+            if e == "n" is
+                out = out + "\n"
+            else if e == "t" is
+                out = out + "\t"
+            else is
+                out = out + e
+            end
+            i += 2
+            start = i
+        else is
+            i += 1
+        end
+    end
+    return out + string_slice(s, start, n)
+end
+
+fn line_of(r: Row) -> string is
+    let mut out: string = to_string(r.id)
+    let mut i: int = 0
+    while i < array_len(r.f) is
+        out = out + "\t" + enc(r.f[i])
+        i += 1
+    end
+    return out
+end
+
+fn row_of(line: string) -> Row is
+    let parts: [string] = string_split(line, "\t")
+    let mut f: [string] = []
+    let mut i: int = 1
+    while i < array_len(parts) is
+        f = array_push(f, dec(parts[i]))
+        i += 1
+    end
+    return Row { id: str_to_int(parts[0]), f: f }
+end
+
+;; ── Tabela ───────────────────────────────────────────────────────────────────
+
+pub fn open(name: string) -> Table is
+    ensure_dirs()
+    let path: string = data_dir() + "/" + name + ".tsv"
+    let mut rows: [Row] = []
+    let mut next: int = 1
+    if file_exists(path) is
+        let lines: [string] = string_split(file_read(path), "\n")
+        let mut i: int = 0
+        while i < array_len(lines) is
+            if lines[i] != "" is
+                let r: Row = row_of(lines[i])
+                if r.id >= next is next = r.id + 1 end
+                rows = array_push(rows, r)
+            end
+            i += 1
+        end
+    end
+    return Table { name: name, path: path, rows: rows, next: next }
+end
+
+pub fn save(t: Table) is
+    ensure_dirs()
+    let mut text: string = ""
+    let mut i: int = 0
+    while i < array_len(t.rows) is
+        text = text + line_of(t.rows[i]) + "\n"
+        i += 1
+    end
+    let tmp: string = t.path + ".tmp"
+    file_write(tmp, text)
+    util::run("chmod 600 " + util::sq(tmp) + " && mv -f " + util::sq(tmp) + " " + util::sq(t.path))
+end
+
+pub fn count(t: Table) -> int is
+    return array_len(t.rows)
+end
+
+pub fn index_of(t: Table, id: int) -> int is
+    let mut i: int = 0
+    while i < array_len(t.rows) is
+        if t.rows[i].id == id is return i end
+        i += 1
+    end
+    return -1
+end
+
+pub fn exists(t: Table, id: int) -> bool is
+    return index_of(t, id) >= 0
+end
+
+;; Dodaje wiersz (dopisując go do pliku) i zwraca jego id.
+pub fn insert(t: Table, fields: [string]) -> int is
+    let id: int = t.next
+    t.next = id + 1
+    let r: Row = Row { id: id, f: fields }
+    t.rows = array_push(t.rows, r)
+    ensure_dirs()
+    let existed: bool = file_exists(t.path)
+    __builtin_fs_append(t.path, line_of(r) + "\n")
+    if !existed is util::run("chmod 600 " + util::sq(t.path)) end
+    return id
+end
+
+;; Pole `col` wiersza `id` ("" gdy brak).
+pub fn get(t: Table, id: int, col: int) -> string is
+    let i: int = index_of(t, id)
+    if i < 0 || col >= array_len(t.rows[i].f) is return "" end
+    return t.rows[i].f[col]
+end
+
+pub fn get_int(t: Table, id: int, col: int) -> int is
+    return str_to_int(get(t, id, col))
+end
+
+pub fn set(t: Table, id: int, col: int, val: string) is
+    let i: int = index_of(t, id)
+    if i < 0 is return end
+    while array_len(t.rows[i].f) <= col is
+        t.rows[i].f = array_push(t.rows[i].f, "")
+    end
+    t.rows[i].f[col] = val
+    save(t)
+end
+
+;; Ustawia kilka pól naraz jednym zapisem: pary (kolumna, wartość).
+pub fn set_many(t: Table, id: int, cols: [int], vals: [string]) is
+    let i: int = index_of(t, id)
+    if i < 0 is return end
+    let mut k: int = 0
+    while k < array_len(cols) is
+        while array_len(t.rows[i].f) <= cols[k] is
+            t.rows[i].f = array_push(t.rows[i].f, "")
+        end
+        t.rows[i].f[cols[k]] = vals[k]
+        k += 1
+    end
+    save(t)
+end
+
+pub fn set_int(t: Table, id: int, col: int, n: int) is
+    set(t, id, col, to_string(n))
+end
+
+pub fn remove(t: Table, id: int) is
+    let mut keep: [Row] = []
+    let mut i: int = 0
+    while i < array_len(t.rows) is
+        if t.rows[i].id != id is keep = array_push(keep, t.rows[i]) end
+        i += 1
+    end
+    t.rows = keep
+    save(t)
+end
+
+;; Usuwa wiersze, w których pole `col` równa się `val`; zwraca liczbę usuniętych.
+pub fn remove_where(t: Table, col: int, val: string) -> int is
+    let mut keep: [Row] = []
+    let mut gone: int = 0
+    let mut i: int = 0
+    while i < array_len(t.rows) is
+        let r: Row = t.rows[i]
+        let v: string = if col < array_len(r.f) then r.f[col] else ""
+        if v == val is
+            gone += 1
+        else is
+            keep = array_push(keep, r)
+        end
+        i += 1
+    end
+    if gone > 0 is
+        t.rows = keep
+        save(t)
+    end
+    return gone
+end
+
+pub fn clear(t: Table) is
+    t.rows = []
+    save(t)
+end
+
+pub fn field(r: Row, col: int) -> string is
+    if col < array_len(r.f) is return r.f[col] end
+    return ""
+end
+
+pub fn field_int(r: Row, col: int) -> int is
+    return str_to_int(field(r, col))
+end
+
+;; ── Ustawienia (klucz → wartość) ─────────────────────────────────────────────
+
+pub fn setting(t: Table, key: string, dflt: string) -> string is
+    let mut i: int = 0
+    while i < array_len(t.rows) is
+        if t.rows[i].f[0] == key is return t.rows[i].f[1] end
+        i += 1
+    end
+    return dflt
+end
+
+pub fn set_setting(t: Table, key: string, val: string) is
+    let mut i: int = 0
+    while i < array_len(t.rows) is
+        if t.rows[i].f[0] == key is
+            if t.rows[i].f[1] != val is
+                t.rows[i].f[1] = val
+                save(t)
+            end
+            return
+        end
+        i += 1
+    end
+    insert(t, [key, val])
+end

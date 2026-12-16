@@ -1,0 +1,180 @@
+use "hlib -> gui"
+mod util
+mod ui
+mod state
+
+;; ── Wspólne elementy widoków ─────────────────────────────────────────────────
+
+pub const PAGE_PAD: f64 = 22.0
+
+pub fn chip(label: string, id: string, on: bool) -> Element is
+    return ui::btn(label, id, if on then "chip_on" else "chip", "")
+end
+
+pub fn tog(label: string, id: string, on: bool) -> Element is
+    let t: Element = toggler(label, on)
+    Element_set_msg(t, id)
+    return t
+end
+
+;; Pole tekstowe powiązane z szkicem formularza `key` (wiadomość "f:<key>").
+pub fn field(s: state::St, key: string, placeholder: string) -> Element is
+    let e: Element = text_input(placeholder, state::form_get(s, key))
+    Element_set_id(e, "f:" + key)
+    Element_set_msg(e, "f:" + key)
+    ui::set_w_fill(e)
+    return e
+end
+
+pub fn field_secret(s: state::St, key: string, placeholder: string) -> Element is
+    let e: Element = field(s, key, placeholder)
+    Element_set_secret(e, true)
+    return e
+end
+
+pub fn pick(options: [string], selected: string, id: string, width: f64) -> Element is
+    let opts: List_Str = List_Str_new()
+    let mut i: int = 0
+    while i < array_len(options) is
+        List_Str_push(opts, options[i])
+        i += 1
+    end
+    let p: Element = pick_list(opts, selected)
+    List_Str_free(opts)
+    Element_set_msg(p, id)
+    Element_set_id(p, id)
+    if width > 0.0 is ui::set_w_px(p, width) end
+    return p
+end
+
+pub fn tab_bar(names: [string], sel: int) -> Element is
+    let opts: List_Str = List_Str_new()
+    let mut i: int = 0
+    while i < array_len(names) is
+        List_Str_push(opts, names[i])
+        i += 1
+    end
+    let t: Element = tabs(opts, sel)
+    List_Str_free(opts)
+    Element_set_msg(t, "tab")
+    Element_set_id(t, "tabs")
+    return t
+end
+
+;; Przewijana strona o ograniczonej szerokości.
+pub fn page(id: string, kids: List_Element) -> Element is
+    let col: Element = ui::v_col(kids, 16.0)
+    ui::set_w_fill(col)
+    ui::set_max_w(col, 900.0)
+    ui::set_pad(col, PAGE_PAD)
+    let sc: Element = scrollable(col)
+    Element_free(col)
+    Element_set_id(sc, id)
+    ui::set_w_fill(sc)
+    ui::set_h_fill(sc)
+    return sc
+end
+
+pub fn head(title: string, sub: string) -> Element is
+    let k: List_Element = List_Element_new()
+    ui::add(k, ui::title(title))
+    if sub != "" is ui::add(k, ui::muted(sub)) end
+    let c: Element = ui::v_col(k, 4.0)
+    ui::set_w_fill(c)
+    return c
+end
+
+pub fn row2(a: Element, b: Element, gap: f64) -> Element is
+    let k: List_Element = List_Element_new()
+    ui::add(k, a)
+    ui::add(k, b)
+    return ui::v_row(k, gap)
+end
+
+;; Wiersz: dwa elementy, pierwszy rozciągnięty.
+pub fn line(main: Element, right: Element) -> Element is
+    ui::set_w_fill(main)
+    let r: Element = row2(main, right, 8.0)
+    ui::set_align(r, 0, 1)
+    ui::set_w_fill(r)
+    return r
+end
+
+;; Przycisk niszczący z potwierdzeniem: pierwsze kliknięcie pyta, drugie wykonuje.
+pub fn danger_btn(s: state::St, label: string, id: string, icon_name: string) -> Element is
+    if s.confirm == id is
+        return ui::btn("Na pewno? Kliknij ponownie", id, "danger", "triangle-alert")
+    end
+    return ui::btn(label, id, "ghost", icon_name)
+end
+
+pub fn status_pill(text: string, color: int) -> Element is
+    return ui::pill(text, color)
+end
+
+pub fn state_color(st: string) -> int is
+    if st == "done" || st == "aktywny" is return ui::c_ok() end
+    if st == "failed" || st == "paused" is return ui::c_bad() end
+    if st == "running" is return ui::c_accent() end
+    return util::rgb(120, 130, 150)
+end
+
+pub fn state_label(st: string) -> string is
+    if st == "pending" is return "oczekuje" end
+    if st == "running" is return "w toku" end
+    if st == "done" is return "gotowe" end
+    if st == "failed" is return "błąd" end
+    if st == "paused" is return "wstrzymane" end
+    return st
+end
+
+;; Pusty stan listy.
+pub fn empty(text: string) -> Element is
+    let t: Element = ui::muted(text)
+    ui::set_pad(t, 8.0)
+    return t
+end
+
+;; ── Awatary ─────────────────────────────────────────────────────────────────
+
+fn first_char(s: string) -> string is
+    let t: string = string_trim(s)
+    if t == "" is return "?" end
+    let b: int = byte_at(t, 0)
+    let n: int = if b >= 240 then 4 else if b >= 224 then 3 else if b >= 192 then 2 else 1
+    return string_upper(string_slice(t, 0, n))
+end
+
+;; Czy ścieżka wskazuje na rozsądny plik obrazu (png/jpg/jpeg/webp, do 5 MB).
+pub fn image_ok(path: string) -> bool is
+    let p: string = string_trim(path)
+    if p == "" || !file_exists(p) is return false end
+    let low: string = string_lower(p)
+    if !(string_ends_with(low, ".png") || string_ends_with(low, ".jpg") || string_ends_with(low, ".jpeg") || string_ends_with(low, ".webp")) is return false end
+    let sz: int = util::str_to_int_or(string_trim(util::capture("stat -c %s " + util::sq(p) + " 2>/dev/null")), 0)
+    return sz > 0 && sz <= 5000000
+end
+
+;; Okrągły awatar: obraz użytkownika albo kolorowe kółko z inicjałem.
+pub fn avatar(path: string, name: string, accent: bool, size: f64) -> Element is
+    if image_ok(path) is
+        let im: Element = image(string_trim(path))
+        ui::set_w_px(im, size)
+        ui::set_h_px(im, size)
+        ui::set_radius(im, size / 2.0)
+        ui::set_clip(im)
+        return im
+    end
+    let t: Element = text(first_char(name))
+    ui::set_size(t, size * 0.5)
+    ui::set_bold(t)
+    ui::set_fg(t, util::rgb(255, 255, 255))
+    let c: Element = container(t)
+    Element_free(t)
+    ui::set_w_px(c, size)
+    ui::set_h_px(c, size)
+    ui::set_radius(c, size / 2.0)
+    ui::set_bg(c, if accent then ui::c_accent() else util::rgb(90, 110, 150))
+    ui::set_align(c, 1, 1)
+    return c
+end

@@ -1,0 +1,150 @@
+mod util
+mod jx
+mod db
+mod data
+
+;; ── Kopia zapasowa: eksport i import JSON ────────────────────────────────────
+;; Eksport zawiera rozmowy, pamięć, projekty, dokumenty RAG. Nie zawiera kluczy API.
+
+fn mem_json(d: data::Data) -> string is
+    let mut out: [string] = []
+    let mut i: int = 0
+    while i < array_len(d.mems.rows) is
+        let r: db::Row = d.mems.rows[i]
+        out = array_push(out, jx::obj([jx::kv("cat", r.f[data::E_CAT]), jx::kv("key", r.f[data::E_KEY]), jx::kv("val", r.f[data::E_VAL]), jx::kv("src", r.f[data::E_SRC])]))
+        i += 1
+    end
+    return jx::arr(out)
+end
+
+fn proj_json(d: data::Data) -> string is
+    let mut out: [string] = []
+    let mut i: int = 0
+    while i < array_len(d.projects.rows) is
+        let r: db::Row = d.projects.rows[i]
+        out = array_push(out, jx::obj([jx::kv("name", r.f[data::P_NAME]), jx::kv("desc", r.f[data::P_DESC]), jx::kv("status", r.f[data::P_STATUS]), jx::kv("prio", r.f[data::P_PRIO]), jx::kv("last", r.f[data::P_LAST]), jx::kv("next", r.f[data::P_NEXT]), jx::kv("due", r.f[data::P_DUE]), jx::kv("links", r.f[data::P_LINKS])]))
+        i += 1
+    end
+    return jx::arr(out)
+end
+
+fn rag_json(d: data::Data) -> string is
+    let mut out: [string] = []
+    let mut i: int = 0
+    while i < array_len(d.rag.rows) is
+        let r: db::Row = d.rag.rows[i]
+        out = array_push(out, jx::obj([jx::kv("project", data::project_name(d, util::str_to_int_or(r.f[data::R_PROJ], 0))), jx::kv("name", r.f[data::R_NAME]), jx::kv("text", r.f[data::R_TEXT])]))
+        i += 1
+    end
+    return jx::arr(out)
+end
+
+fn msgs_json(d: data::Data) -> string is
+    let mut out: [string] = []
+    let mut i: int = 0
+    while i < array_len(d.msgs.rows) is
+        let r: db::Row = d.msgs.rows[i]
+        out = array_push(out, jx::obj([jx::kv("ts", r.f[data::M_TS]), jx::kv("role", r.f[data::M_ROLE]), jx::kv("text", r.f[data::M_TEXT]), jx::kv("engine", r.f[data::M_ENGINE]), jx::kv("model", r.f[data::M_MODEL]), jx::kv("project", data::project_name(d, util::str_to_int_or(r.f[data::M_PROJ], 0)))]))
+        i += 1
+    end
+    return jx::arr(out)
+end
+
+pub fn export_all(d: data::Data, path: string) -> string is
+    if string_trim(path) == "" is return "Podaj ścieżkę pliku." end
+    let body: string = jx::obj([jx::kv_int("version", 1), jx::kv("exported", util::now_iso()), jx::kv_raw("projects", proj_json(d)), jx::kv_raw("memory", mem_json(d)), jx::kv_raw("rag", rag_json(d)), jx::kv_raw("messages", msgs_json(d))])
+    file_write(path, body)
+    if !file_exists(path) is return "Nie udało się zapisać pliku." end
+    util::run("chmod 600 " + util::sq(path))
+    return ""
+end
+
+pub fn export_memory(d: data::Data, path: string) -> string is
+    if string_trim(path) == "" is return "Podaj ścieżkę pliku." end
+    file_write(path, jx::obj([jx::kv_raw("memory", mem_json(d))]))
+    if !file_exists(path) is return "Nie udało się zapisać pliku." end
+    return ""
+end
+
+fn find_proj(d: data::Data, name: string) -> int is
+    let mut i: int = 0
+    while i < array_len(d.projects.rows) is
+        if d.projects.rows[i].f[data::P_NAME] == name is return d.projects.rows[i].id end
+        i += 1
+    end
+    return 0
+end
+
+fn proj_id(d: data::Data, name: string) -> int is
+    let id: int = find_proj(d, name)
+    if id > 0 is return id end
+    if string_trim(name) == "" is return data::default_project(d) end
+    return data::add_project(d, name, "")
+end
+
+;; Zwraca opis wyniku (lub błąd). Dodaje do istniejących danych, nie nadpisuje.
+pub fn import_all(d: data::Data, path: string) -> string is
+    if !file_exists(path) is return "Nie ma takiego pliku." end
+    let raw: string = file_read(path)
+    if string_len(raw) > 100000000 is return "Plik jest za duży." end
+    let o: jx::Obj = jx::parse_object(raw)
+    if !jx::has(o, "version") is return "To nie jest kopia LegendaryOS AI." end
+    let mut np: int = 0
+    let mut nm: int = 0
+    let mut nr: int = 0
+    let mut ng: int = 0
+    let ps: [string] = jx::items(jx::get(o, "projects"))
+    let mut i: int = 0
+    while i < array_len(ps) is
+        let p: jx::Obj = jx::parse_object(ps[i])
+        let nm0: string = jx::get_str(p, "name")
+        if nm0 != "" && find_proj(d, nm0) <= 0 is
+            let id: int = data::add_project(d, nm0, jx::get_str(p, "desc"))
+            if id > 0 is
+                db::set_many(d.projects, id, [data::P_STATUS, data::P_PRIO, data::P_LAST, data::P_NEXT, data::P_DUE, data::P_LINKS], [jx::get_str(p, "status"), jx::get_str(p, "prio"), jx::get_str(p, "last"), jx::get_str(p, "next"), jx::get_str(p, "due"), jx::get_str(p, "links")])
+                np += 1
+            end
+        end
+        i += 1
+    end
+    let ms: [string] = jx::items(jx::get(o, "memory"))
+    i = 0
+    while i < array_len(ms) is
+        let m: jx::Obj = jx::parse_object(ms[i])
+        if data::add_mem(d, jx::get_str(m, "cat"), jx::get_str(m, "key"), jx::get_str(m, "val"), "import", -1) > 0 is nm += 1 end
+        i += 1
+    end
+    let rs: [string] = jx::items(jx::get(o, "rag"))
+    i = 0
+    while i < array_len(rs) is
+        let r: jx::Obj = jx::parse_object(rs[i])
+        if data::add_rag(d, proj_id(d, jx::get_str(r, "project")), jx::get_str(r, "name"), jx::get_str(r, "text")) > 0 is nr += 1 end
+        i += 1
+    end
+    let gs: [string] = jx::items(jx::get(o, "messages"))
+    i = 0
+    while i < array_len(gs) is
+        let g: jx::Obj = jx::parse_object(gs[i])
+        if jx::get_str(g, "text") != "" is
+            let id: int = data::add_msg(d, jx::get_str(g, "role"), jx::get_str(g, "text"), jx::get_str(g, "engine"), jx::get_str(g, "model"), proj_id(d, jx::get_str(g, "project")))
+            if id > 0 is ng += 1 end
+        end
+        i += 1
+    end
+    data::audit(d, "import", path, "")
+    return "Zaimportowano: " + to_string(np) + " projektów, " + to_string(nm) + " wpisów pamięci, " + to_string(nr) + " dokumentów, " + to_string(ng) + " wiadomości."
+end
+
+;; Czyści wszystkie dane i tworzy domyślny projekt.
+pub fn wipe(d: data::Data) is
+    db::clear(d.msgs)
+    db::clear(d.mems)
+    db::clear(d.projects)
+    db::clear(d.rag)
+    db::clear(d.tasks)
+    db::clear(d.nudges)
+    db::clear(d.steps)
+    db::clear(d.audit)
+    db::clear(d.cfg)
+    data::add_project(d, "Ogólny", "")
+end

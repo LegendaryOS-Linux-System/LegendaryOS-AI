@@ -1,0 +1,270 @@
+use "hlib -> gui"
+mod util
+mod db
+mod ui
+mod view
+mod state
+mod data
+mod flow
+
+;; ── Ekrany: projekty, pamięć, zadania i szturchnięcia  ───────────────
+
+fn card_box(inner: Element) -> Element is
+    let c: Element = container(inner)
+    Element_free(inner)
+    Element_set_class(c, "card")
+    ui::set_pad(c, 14.0)
+    ui::set_w_fill(c)
+    return c
+end
+
+fn labeled(label: string, e: Element) -> Element is
+    let k: List_Element = List_Element_new()
+    ui::add(k, ui::caption_el(label))
+    ui::set_w_fill(e)
+    ui::add(k, e)
+    let c: Element = ui::v_col(k, 3.0)
+    ui::set_w_fill(c)
+    return c
+end
+
+fn flag(s: state::St, key: string) -> bool is
+    return state::form_get(s, key) == "1"
+end
+
+;; ── Projekty ────────────────────────────────────────────────────────────────
+
+pub fn projects(s: state::St) -> Element is
+    let k: List_Element = List_Element_new()
+    ui::add(k, view::head("Projekty", "Każdy projekt ma własną rozmowę, kartę, dokumenty i pamięć."))
+    let list: List_Element = List_Element_new()
+    let mut i: int = 0
+    while i < array_len(s.d.projects.rows) is
+        let r: db::Row = s.d.projects.rows[i]
+        let cur: bool = r.id == s.proj
+        let name: Element = ui::btn((if cur then "● " else "") + r.f[data::P_NAME], "proj:open:" + to_string(r.id), if cur then "row_on" else "row", "folder")
+        let right: Element = view::danger_btn(s, "Usuń", "proj:del:" + to_string(r.id), "trash")
+        ui::add(list, view::line(name, right))
+        i += 1
+    end
+    ui::add(k, card_box(ui::v_col(list, 4.0)))
+
+    let nf: List_Element = List_Element_new()
+    ui::add(nf, ui::lbl_size("Nowy projekt", "", 15.0, true))
+    ui::add(nf, view::field(s, "proj.name", "Nazwa"))
+    ui::add(nf, view::field(s, "proj.desc", "Krótki opis"))
+    ui::add(nf, ui::btn("Utwórz", "proj:new", "primary", "plus"))
+    ui::add(k, card_box(ui::v_col(nf, 8.0)))
+
+    ;; karta bieżącego projektu
+    let p: int = s.proj
+    state::form_seed(s, "card.status", db::get(s.d.projects, p, data::P_STATUS))
+    state::form_seed(s, "card.prio", db::get(s.d.projects, p, data::P_PRIO))
+    state::form_seed(s, "card.last", db::get(s.d.projects, p, data::P_LAST))
+    state::form_seed(s, "card.next", db::get(s.d.projects, p, data::P_NEXT))
+    state::form_seed(s, "card.due", db::get(s.d.projects, p, data::P_DUE))
+    state::form_seed(s, "card.links", db::get(s.d.projects, p, data::P_LINKS))
+    let cf: List_Element = List_Element_new()
+    ui::add(cf, ui::lbl_size("Karta projektu: " + data::project_name(s.d, p), "", 15.0, true))
+    ui::add(cf, labeled("Status", view::field(s, "card.status", "np. w toku")))
+    ui::add(cf, labeled("Priorytet", view::field(s, "card.prio", "np. wysoki")))
+    ui::add(cf, labeled("Ostatnio zrobione", view::field(s, "card.last", "")))
+    ui::add(cf, labeled("Następny krok", view::field(s, "card.next", "")))
+    ui::add(cf, labeled("Termin", view::field(s, "card.due", "RRRR-MM-DD")))
+    ui::add(cf, labeled("Linki / uwagi", view::field(s, "card.links", "")))
+    ui::add(cf, ui::btn("Zapisz kartę", "card:save", "primary", "check"))
+    ui::add(k, card_box(ui::v_col(cf, 8.0)))
+
+    ;; dokumenty RAG
+    let rg: List_Element = List_Element_new()
+    ui::add(rg, ui::lbl_size("Dokumenty projektu (RAG)", "", 15.0, true))
+    let ok: bool = db::get(s.d.projects, p, data::P_RAGOK) == "1"
+    ui::add(rg, view::tog("Zgoda: fragmenty dokumentów mogą trafiać do modelu (także zdalnego)", "rag:consent", ok))
+    let ids: [int] = data::rag_of(s.d, p)
+    let mut j: int = 0
+    while j < array_len(ids) is
+        let id: int = ids[j]
+        let on: bool = db::get(s.d.rag, id, data::R_ON) == "1"
+        let t: Element = ui::para(db::get(s.d.rag, id, data::R_NAME) + "  ·  " + to_string(string_len(db::get(s.d.rag, id, data::R_TEXT))) + " zn.", 13.0)
+        let b: Element = view::row2(ui::btn(if on then "Włączony" else "Wyłączony", "rag:tog:" + to_string(id), if on then "chip_on" else "chip", ""), ui::icon_btn("trash", "rag:del:" + to_string(id)), 6.0)
+        ui::add(rg, view::line(t, b))
+        j += 1
+    end
+    if array_len(ids) == 0 is ui::add(rg, view::empty("Brak dokumentów.")) end
+    ui::add(rg, labeled("Dodaj plik (txt, kod, docx, pdf) – ścieżka", view::field(s, "rag.path", "/home/ja/notatki.txt")))
+    ui::add(rg, ui::btn("Wczytaj plik", "rag:add_file", "chip", "upload"))
+    ui::add(rg, labeled("Albo wklej tekst", view::field(s, "rag.text", "treść")))
+    ui::add(rg, view::field(s, "rag.name", "Nazwa dokumentu"))
+    ui::add(rg, ui::btn("Dodaj tekst", "rag:add_text", "chip", "plus"))
+    ui::add(k, card_box(ui::v_col(rg, 8.0)))
+    return view::page("projects", k)
+end
+
+;; ── Pamięć ──────────────────────────────────────────────────────────────────
+
+pub fn memory(s: state::St) -> Element is
+    let k: List_Element = List_Element_new()
+    ui::add(k, view::head("Pamięć", "Fakty, które AI ma pamiętać. Wyłączone wpisy nie trafiają do kontekstu."))
+    let af: List_Element = List_Element_new()
+    let editing: bool = s.edit_mem > 0 && db::exists(s.d.mems, s.edit_mem)
+    ui::add(af, ui::lbl_size(if editing then "Edycja wpisu" else "Nowy wpis", "", 15.0, true))
+    ui::add(af, view::field(s, "mem.cat", "Kategoria (np. preferencje)"))
+    ui::add(af, view::field(s, "mem.key", "Klucz (np. ulubiony język)"))
+    ui::add(af, view::field(s, "mem.val", "Wartość"))
+    let btns: Element = view::row2(ui::btn(if editing then "Zapisz zmiany" else "Dodaj", if editing then "mem:save" else "mem:add", "primary", "check"), ui::btn("Anuluj", "mem:cancel", "ghost", "x"), 8.0)
+    ui::add(af, btns)
+    ui::add(k, card_box(ui::v_col(af, 8.0)))
+
+    ui::add(k, view::field(s, "mem.filter", "Szukaj we wpisach…"))
+    let q: string = string_lower(state::form_get(s, "mem.filter"))
+    let list: List_Element = List_Element_new()
+    let limit: int = 40 + s.mem_more
+    let mut shown: int = 0
+    let mut matched: int = 0
+    ;; najpierw przypięte, potem reszta od najnowszych
+    let mut pass: int = 0
+    while pass < 2 is
+        let mut i: int = array_len(s.d.mems.rows) - 1
+        while i >= 0 is
+            let r: db::Row = s.d.mems.rows[i]
+            let pinned: bool = r.f[data::E_PIN] == "1"
+            if pinned == (pass == 0) is
+                let hay: string = string_lower(r.f[data::E_CAT] + " " + r.f[data::E_KEY] + " " + r.f[data::E_VAL])
+                if q == "" || string_contains(hay, q) is
+                    matched += 1
+                    if shown < limit is
+                        let on: bool = r.f[data::E_ON] == "1"
+                        let tx: Element = ui::para((if pinned then "📌 " else "") + "[" + r.f[data::E_CAT] + "] " + r.f[data::E_KEY] + ": " + util::cut(r.f[data::E_VAL], 400), 13.0)
+                        let sub: Element = ui::caption_el(r.f[data::E_SRC] + " · " + util::short_ts(r.f[data::E_UPDATED]) + " · " + (if r.f[data::E_PROJ] == "" then "globalnie" else data::project_name(s.d, util::str_to_int_or(r.f[data::E_PROJ], 0))) + " · użyto " + r.f[data::E_HITS] + "×")
+                        let l: List_Element = List_Element_new()
+                        ui::add(l, tx)
+                        ui::add(l, sub)
+                        let main: Element = ui::v_col(l, 2.0)
+                        let b: List_Element = List_Element_new()
+                        ui::add(b, ui::btn(if on then "Aktywny" else "Wyłączony", "mem:tog:" + to_string(r.id), if on then "chip_on" else "chip", ""))
+                        ui::add(b, ui::icon_btn("star", "mem:pin:" + to_string(r.id)))
+                        ui::add(b, ui::icon_btn("pencil", "mem:edit:" + to_string(r.id)))
+                        ui::add(b, ui::icon_btn("trash", "mem:del:" + to_string(r.id)))
+                        ui::add(list, view::line(main, ui::v_row(b, 6.0)))
+                        shown += 1
+                    end
+                end
+            end
+            i -= 1
+        end
+        pass += 1
+    end
+    if shown == 0 is ui::add(list, view::empty("Brak wpisów.")) end
+    if matched > shown is ui::add(list, ui::btn("Pokaż więcej (" + to_string(matched - shown) + " ukrytych)", "mem:more", "chip", "arrow-down")) end
+    ui::add(k, card_box(ui::v_col(list, 8.0)))
+    let tools: List_Element = List_Element_new()
+    ui::add(tools, ui::btn("Uporządkuj (usuń duplikaty)", "mem:tidy", "chip", "refresh-cw"))
+    ui::add(tools, ui::btn("Eksport do JSON", "mem:export", "chip", "download"))
+    ui::add(k, ui::v_row(tools, 8.0))
+    ui::add(k, ui::caption_el("Wpis o tym samym kluczu nadpisuje starszą wartość. Przypięte wpisy zawsze trafiają do kontekstu. Wpisy dobierane są po rdzeniach słów z pytania."))
+    return view::page("memory", k)
+end
+
+;; ── Zadania i szturchnięcia ─────────────────────────────────────────────────
+
+fn tasks_tab(s: state::St) -> Element is
+    let k: List_Element = List_Element_new()
+    let nf: List_Element = List_Element_new()
+    ui::add(nf, ui::lbl_size("Nowe zadanie", "", 15.0, true))
+    ui::add(nf, view::field(s, "t.title", "Tytuł"))
+    ui::add(nf, view::field(s, "t.prompt", "Polecenie dla AI"))
+    ui::add(nf, view::field(s, "t.due", "Termin RRRR-MM-DD GG:MM (opcjonalnie)"))
+    ui::add(nf, view::chip("Wykonaj automatycznie o terminie", "ftog:t.auto", flag(s, "t.auto")))
+    ui::add(nf, ui::btn("Dodaj zadanie", "task:add", "primary", "plus"))
+    ui::add(k, card_box(ui::v_col(nf, 8.0)))
+    let mut shown: int = 0
+    let mut i: int = array_len(s.d.tasks.rows) - 1
+    while i >= 0 is
+        let r: db::Row = s.d.tasks.rows[i]
+        let st: string = r.f[data::T_STATE]
+        let l: List_Element = List_Element_new()
+        let h: List_Element = List_Element_new()
+        ui::add(h, ui::lbl_size(r.f[data::T_TITLE], "", 14.0, true))
+        ui::add(h, view::status_pill(view::state_label(st), view::state_color(st)))
+        ui::add(l, ui::v_row(h, 8.0))
+        let due: int = util::str_to_int_or(r.f[data::T_DUE], 0)
+        ui::add(l, ui::caption_el(data::project_name(s.d, util::str_to_int_or(r.f[data::T_PROJ], 0)) + (if due > 0 then " · termin " + util::fmt_epoch(due) else "") + (if r.f[data::T_AUTO] == "1" then " · auto" else "") + " · " + r.f[data::T_ORIGIN]))
+        ui::add(l, ui::para(util::cut(r.f[data::T_PROMPT], 300), 13.0))
+        if r.f[data::T_RESULT] != "" is
+            let res: Element = ui::para(util::cut(r.f[data::T_RESULT], 1500), 13.0)
+            let c: Element = container(res)
+            Element_free(res)
+            Element_set_class(c, "code")
+            ui::set_w_fill(c)
+            ui::add(l, c)
+        end
+        let b: List_Element = List_Element_new()
+        if st != "running" is ui::add(b, ui::btn("Uruchom", "task:run:" + to_string(r.id), "chip", "play")) end
+        if st != "done" is ui::add(b, ui::btn("Gotowe", "task:done:" + to_string(r.id), "chip", "check")) end
+        if r.f[data::T_RESULT] != "" is ui::add(b, ui::btn("Kopiuj wynik", "task:copy:" + to_string(r.id), "chip", "copy")) end
+        ui::add(b, ui::icon_btn("trash", "task:del:" + to_string(r.id)))
+        ui::add(l, ui::v_row(b, 6.0))
+        ui::add(k, card_box(ui::v_col(l, 6.0)))
+        shown += 1
+        i -= 1
+    end
+    if shown == 0 is ui::add(k, view::empty("Brak zadań.")) end
+    return ui::v_col(k, 12.0)
+end
+
+fn nudges_tab(s: state::St) -> Element is
+    let k: List_Element = List_Element_new()
+    ui::add(k, ui::muted("Szturchnięcie to zadanie wieloetapowe: AI układa plan, a potem co kilka minut wykonuje kolejny krok. Aplikacja musi być otwarta."))
+    let nf: List_Element = List_Element_new()
+    ui::add(nf, ui::lbl_size("Nowe szturchnięcie", "", 15.0, true))
+    ui::add(nf, view::field(s, "n.name", "Nazwa (opcjonalnie)"))
+    ui::add(nf, view::field(s, "n.goal", "Cel"))
+    ui::add(nf, view::field(s, "n.interval", "Odstęp między krokami w minutach (domyślnie 5)"))
+    ui::add(nf, ui::btn("Rozpocznij", "nudge:add", "primary", "play"))
+    ui::add(k, card_box(ui::v_col(nf, 8.0)))
+    let mut shown: int = 0
+    let mut i: int = array_len(s.d.nudges.rows) - 1
+    while i >= 0 is
+        let r: db::Row = s.d.nudges.rows[i]
+        let st: string = r.f[data::N_STATE]
+        let l: List_Element = List_Element_new()
+        let h: List_Element = List_Element_new()
+        ui::add(h, ui::lbl_size(r.f[data::N_NAME], "", 14.0, true))
+        ui::add(h, view::status_pill(view::state_label(st), view::state_color(st)))
+        ui::add(l, ui::v_row(h, 8.0))
+        ui::add(l, ui::caption_el("krok " + r.f[data::N_IDX] + " / " + r.f[data::N_TOTAL] + " · co " + r.f[data::N_INTERVAL] + " min · " + data::project_name(s.d, util::str_to_int_or(r.f[data::N_PROJ], 0))))
+        ui::add(l, ui::para(util::cut(r.f[data::N_GOAL], 300), 13.0))
+        if r.f[data::N_ERR] != "" is ui::add(l, ui::note(r.f[data::N_ERR], ui::c_bad())) end
+        let res: string = flow::nudge_results(s, r.id)
+        if res != "" is
+            let t: Element = ui::para(util::cut(res, 1500), 13.0)
+            let c: Element = container(t)
+            Element_free(t)
+            Element_set_class(c, "code")
+            ui::set_w_fill(c)
+            ui::add(l, c)
+        end
+        let b: List_Element = List_Element_new()
+        if st == "running" is
+            ui::add(b, ui::btn("Wstrzymaj", "nudge:pause:" + to_string(r.id), "chip", "pause"))
+            ui::add(b, ui::btn("Krok teraz", "nudge:now:" + to_string(r.id), "chip", "play"))
+        else if st == "paused" || st == "failed" is
+            ui::add(b, ui::btn("Wznów", "nudge:resume:" + to_string(r.id), "chip", "play"))
+        end
+        ui::add(b, ui::icon_btn("trash", "nudge:del:" + to_string(r.id)))
+        ui::add(l, ui::v_row(b, 6.0))
+        ui::add(k, card_box(ui::v_col(l, 6.0)))
+        shown += 1
+        i -= 1
+    end
+    if shown == 0 is ui::add(k, view::empty("Brak szturchnięć.")) end
+    return ui::v_col(k, 12.0)
+end
+
+pub fn tasks(s: state::St) -> Element is
+    let k: List_Element = List_Element_new()
+    ui::add(k, view::head("Zadania", "Jednorazowe polecenia dla AI, także z terminem, oraz zadania wieloetapowe."))
+    ui::add(k, view::tab_bar(["Zadania", "Szturchnięcia"], s.tab))
+    if s.tab == 1 is ui::add(k, nudges_tab(s)) else is ui::add(k, tasks_tab(s)) end
+    return view::page("tasks", k)
+end

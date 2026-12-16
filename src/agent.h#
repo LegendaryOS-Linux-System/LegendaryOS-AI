@@ -1,0 +1,148 @@
+mod util
+mod jx
+mod db
+mod engine
+mod data
+
+;; ── Działania proponowane przez model ────────────────────────────────────────
+;; Model może dołączyć do odpowiedzi blok ```lai-actions z tablicą JSON. Aplikacja nigdy nie wykonuje ich po cichu:
+;; każda pozycja trafia na listę "Propozycje AI" i czeka na zatwierdzenie (chyba że użytkownik włączył
+;; automatyczne zatwierdzanie zwykłych zapisów w Ustawieniach). Każde wykonane działanie ląduje w dzienniku zmian.
+;; Dozwolone są tylko wymienione niżej działania; nic nie dotyka plików ani poleceń systemu.
+
+pub struct Action is
+    pub kind: string       ;; memory.add | task.add | card.update | rag.add
+    pub raw: string        ;; surowy JSON pozycji
+    pub label: string      ;; opis dla człowieka
+end
+
+const FENCE: string = "```"
+
+;; Rozdziela odpowiedź modelu na tekst bez bloku działań i listę działań.
+pub struct Split is
+    pub text: string
+    pub actions: [Action]
+end
+
+fn describe(kind: string, o: jx::Obj) -> string is
+    if kind == "memory.add" is
+        return "Pamięć [" + jx::get_str(o, "category") + "] " + jx::get_str(o, "key") + ": " + util::cut(jx::get_str(o, "value"), 120)
+    end
+    if kind == "task.add" is
+        let due: string = jx::get_str(o, "due")
+        return "Zadanie: " + jx::get_str(o, "title") + (if due != "" then " (termin " + due + ")" else "")
+    end
+    if kind == "card.update" is
+        return "Karta projektu: " + util::cut(jx::get(o, "fields"), 140)
+    end
+    if kind == "rag.add" is
+        return "Dokument RAG: " + jx::get_str(o, "name") + " (" + to_string(string_len(jx::get_str(o, "text"))) + " znaków)"
+    end
+    return ""
+end
+
+fn known(kind: string) -> bool is
+    return kind == "memory.add" || kind == "task.add" || kind == "card.update" || kind == "rag.add"
+end
+
+pub fn parse(reply: string) -> Split is
+    let open: string = FENCE + "lai-actions"
+    let at: int = string_find(reply, open)
+    if at < 0 is return Split { text: reply, actions: [] } end
+    let after: int = at + string_len(open)
+    let rest: string = string_slice(reply, after, string_len(reply))
+    let close: int = string_find(rest, FENCE)
+    let body: string = if close >= 0 then string_slice(rest, 0, close) else rest
+    let tail: string = if close >= 0 then string_slice(rest, close + 3, string_len(rest)) else ""
+    let text: string = string_trim(string_slice(reply, 0, at) + tail)
+    let arr: string = jx::extract(body)
+    let mut acts: [Action] = []
+    if string_starts_with(arr, "[") is
+        let list: [string] = jx::items(arr)
+        let mut i: int = 0
+        while i < array_len(list) && i < 12 is
+            let o: jx::Obj = jx::parse_object(list[i])
+            let kind: string = jx::get_str(o, "action")
+            if known(kind) is
+                acts = array_push(acts, Action { kind: kind, raw: list[i], label: describe(kind, o) })
+            end
+            i += 1
+        end
+    end
+    return Split { text: text, actions: acts }
+end
+
+;; Wykonuje jedno działanie. Zwraca komunikat dla użytkownika (zaczyna się od "OK" albo "Błąd").
+pub fn apply(d: data::Data, a: Action, proj: int, who: string) -> string is
+    let o: jx::Obj = jx::parse_object(a.raw)
+    if a.kind == "memory.add" is
+        let id: int = data::add_mem(d, jx::get_str(o, "category"), jx::get_str(o, "key"), jx::get_str(o, "value"), who, proj)
+        if id < 0 is return "Błąd: pusta kategoria, klucz lub wartość pamięci." end
+        return "OK: zapisano w pamięci."
+    end
+    if a.kind == "task.add" is
+        let due: int = util::epoch_of(jx::get_str(o, "due"))
+        let id: int = data::add_task(d, jx::get_str(o, "title"), jx::get_str(o, "prompt"), due, false, proj, who)
+        if id < 0 is return "Błąd: zadanie wymaga tytułu i treści." end
+        return "OK: dodano zadanie."
+    end
+    if a.kind == "card.update" is
+        let f: jx::Obj = jx::get_obj(o, "fields")
+        let cols: [int] = [data::P_STATUS, data::P_PRIO, data::P_LAST, data::P_NEXT, data::P_DUE, data::P_LINKS]
+        let keys: [string] = ["status", "priority", "last", "next", "due", "links"]
+        let mut changed: int = 0
+        let mut i: int = 0
+        while i < array_len(keys) is
+            if jx::has(f, keys[i]) is
+                db::set(d.projects, proj, cols[i], util::cut_plain(jx::get_str(f, keys[i]), 600))
+                changed += 1
+            end
+            i += 1
+        end
+        if changed == 0 is return "Błąd: brak pól karty do zmiany." end
+        data::audit(d, "karta*", data::project_name(d, proj), who)
+        return "OK: zaktualizowano kartę projektu (" + to_string(changed) + " pól)."
+    end
+    if a.kind == "rag.add" is
+        let id: int = data::add_rag(d, proj, jx::get_str(o, "name"), jx::get_str(o, "text"))
+        if id < 0 is return "Błąd: dokument wymaga nazwy i treści." end
+        return "OK: dodano dokument do RAG."
+    end
+    return "Błąd: nieznane działanie."
+end
+
+;; Czy działanie jest "zwykłym zapisem" (można je zatwierdzać automatycznie, jeśli użytkownik tak ustawi).
+pub fn routine(a: Action) -> bool is
+    return a.kind == "memory.add" || a.kind == "task.add"
+end
+
+;; ── Automatyczna nauka z rozmowy ─────────────────────────────────────────────
+
+pub fn learn_prompt(user_text: string, reply: string) -> [engine::Msg] is
+    let sys: string = "Wyciągasz z rozmowy trwałe, użyteczne fakty do pamięci długoterminowej. Zwróć WYŁĄCZNIE tablicę JSON (bez komentarza), maksymalnie 6 pozycji: [{\"category\":\"...\",\"key\":\"...\",\"value\":\"...\"}]. Kategorie: PREFERENCJA, FAKT, PROJEKT, DECYZJA, ZNACZENIE. Pomijaj rzeczy przejściowe, hasła, klucze i dane wrażliwe. Jeśli nic się nie nadaje, zwróć []."
+    return [engine::msg("system", sys), engine::msg("user", "Użytkownik napisał:\n" + user_text + "\n\nAsystent odpowiedział:\n" + util::cut_plain(reply, 4000))]
+end
+
+;; Zapisuje wynik uczenia; zwraca liczbę nowych wpisów.
+pub fn apply_learned(d: data::Data, reply: string, proj: int, who: string) -> int is
+    let arr: string = jx::extract(reply)
+    if !string_starts_with(arr, "[") is return 0 end
+    let list: [string] = jx::items(arr)
+    let mut n: int = 0
+    let mut i: int = 0
+    while i < array_len(list) && i < 6 is
+        let o: jx::Obj = jx::parse_object(list[i])
+        let v: string = jx::get_str(o, "value")
+        let k: string = jx::get_str(o, "key")
+        let low: string = string_lower(k + " " + v)
+        let secret: bool = string_contains(low, "hasło") || string_contains(low, "password") || string_contains(low, "api key") || string_contains(low, "token") || string_contains(low, "sk-")
+        if !secret is
+            let before: int = db::count(d.mems)
+            let cat: string = string_upper(jx::get_str(o, "category"))
+            data::add_mem(d, if cat == "" then "FAKT" else cat, k, v, who, proj)
+            if db::count(d.mems) > before is n += 1 end
+        end
+        i += 1
+    end
+    return n
+end

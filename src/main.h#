@@ -1,0 +1,639 @@
+use "hlib -> gui"
+mod util
+mod jx
+mod db
+mod engine
+mod agent
+mod data
+mod ctx
+mod state
+mod flow
+mod ui
+mod view
+mod backup
+mod google
+mod screens
+
+;; ── LegendaryOS AI: pętla główna i obsługa zdarzeń ───────────────────────────
+
+const VERSION: string = "1.0.0"
+const WIN_W: int = 1180
+const WIN_H: int = 780
+const TICK_MS: int = 1000
+
+fn apply_theme(app: App, s: state::St) is
+    let name: string = data::cfg(s.d, "theme", "dark")
+    let mut t: Theme = theme_dark()
+    s.dark = true
+    if name == "light" is
+        Theme_free(t)
+        t = theme_light()
+        s.dark = false
+    else if name != "dark" is
+        Theme_free(t)
+        t = theme_by_name(name)
+    end
+    App_set_theme(app, t)
+    Theme_free(t)
+end
+
+;; Kopiowanie do schowka (Wayland: wl-copy, X11: xclip lub xsel). Tekst idzie przez plik 0600, nie przez argumenty.
+fn clipboard(s: state::St, text: string) is
+    db::ensure_dirs()
+    let f: string = db::data_dir() + "/clip.tmp"
+    file_write(f, text)
+    util::run("chmod 600 " + util::sq(f))
+    let rc: int = util::run("(wl-copy < " + util::sq(f) + " || xclip -selection clipboard < " + util::sq(f) + " || xsel -ib < " + util::sq(f) + ") >/dev/null 2>&1")
+    util::run("rm -f " + util::sq(f))
+    if rc == 0 is
+        state::say(s, "Skopiowano do schowka.")
+    else is
+        state::warn(s, "Brak narzędzia schowka (zainstaluj wl-clipboard lub xclip).")
+    end
+end
+
+fn confirmed(s: state::St, id: string) -> bool is
+    if s.confirm == id is
+        s.confirm = ""
+        return true
+    end
+    s.confirm = id
+    return false
+end
+
+fn id_of(id: string, prefix: string) -> int is
+    return util::str_to_int_or(string_slice(id, string_len(prefix), string_len(id)), -1)
+end
+
+fn msg_text(s: state::St, id: int) -> string is
+    return db::get(s.d.msgs, id, data::M_TEXT)
+end
+
+fn parse_due(s: state::St, raw: string) -> int is
+    let t: string = string_trim(raw)
+    if t == "" is return 0 end
+    let e: int = util::epoch_of(t)
+    if e <= 0 is
+        state::warn(s, "Zły termin. Użyj formatu RRRR-MM-DD GG:MM.")
+        return -1
+    end
+    return e
+end
+
+fn apply_action(app: App, s: state::St, i: int) is
+    if i < 0 || i >= array_len(s.actions) is return end
+    let a: agent::Action = s.actions[i]
+    let res: string = agent::apply(s.d, a, s.action_proj, "model:" + state::cur_engine(s))
+    let mut rest: [agent::Action] = []
+    let mut j: int = 0
+    while j < array_len(s.actions) is
+        if j != i is rest = array_push(rest, s.actions[j]) end
+        j += 1
+    end
+    s.actions = rest
+    state::say(s, res)
+end
+
+fn save_settings(s: state::St) is
+    data::set_cfg(s.d, "names.user", string_trim(state::form_get(s, "set.user")))
+    data::set_cfg(s.d, "names.ai", string_trim(state::form_get(s, "set.ai")))
+    data::set_cfg(s.d, "avatar.user", string_trim(state::form_get(s, "set.av_user")))
+    data::set_cfg(s.d, "avatar.ai", string_trim(state::form_get(s, "set.av_ai")))
+    if (string_trim(state::form_get(s, "set.av_user")) != "" && !view::image_ok(state::form_get(s, "set.av_user"))) || (string_trim(state::form_get(s, "set.av_ai")) != "" && !view::image_ok(state::form_get(s, "set.av_ai"))) is
+        state::warn(s, "Awatar: plik musi istnieć i być png/jpg/webp do 5 MB – inaczej pokażę inicjał.")
+        return
+    end
+    data::set_cfg(s.d, "budget", to_string(util::clamp_i(util::str_to_int_or(state::form_get(s, "set.budget"), 12000), 1000, 400000)))
+    data::set_cfg(s.d, "max_tokens", to_string(util::clamp_i(util::str_to_int_or(state::form_get(s, "set.maxtok"), 0), 0, 200000)))
+    let t: string = string_trim(state::form_get(s, "set.temp"))
+    if t != "" is data::set_cfg(s.d, "temperature", t) end
+    state::say(s, "Zapisano ustawienia.")
+end
+
+;; Zwraca true, gdy trzeba przebudować okno.
+fn update(app: App, s: state::St, id: string, text: string, text2: string, idx: int, flag: bool) -> bool is
+    if string_starts_with(id, "net|") is
+        flow::on_net(app, s, id, text, text2, idx)
+        return true
+    end
+    if string_starts_with(id, "gg|") is
+        google::on_result(app, s, id, text, text2, idx)
+        return true
+    end
+    if id == "sys|codex" is
+        s.codex_note = if idx == 0 then string_trim(text) + " " + string_trim(text2) else "Błąd (" + to_string(idx) + "): " + util::cut(string_trim(text2 + " " + text), 300)
+        if string_trim(s.codex_note) == "" is s.codex_note = "Gotowe." end
+        return true
+    end
+    if string_starts_with(id, "f:") is
+        state::form_set(s, string_slice(id, 2, string_len(id)), text)
+        return string_starts_with(id, "f:mem.filter")
+    end
+    if id == "composer" is
+        state::form_set(s, "composer", text)
+        return false
+    end
+    if id == "send" is
+        flow::send(app, s, state::form_get(s, "composer"))
+        return true
+    end
+    if id == "stop" is
+        flow::cancel_chat(app, s)
+        return true
+    end
+    if id == "retry" is
+        flow::retry(app, s)
+        return true
+    end
+    if string_starts_with(id, "nav:") is
+        s.screen = string_slice(id, 4, string_len(id))
+        s.tab = 0
+        s.confirm = ""
+        s.scroll_end = s.screen == "chat"
+        return true
+    end
+    if id == "tab" is
+        s.tab = idx
+        return true
+    end
+    if string_starts_with(id, "ftog:") is
+        let key: string = string_slice(id, 5, string_len(id))
+        state::form_set(s, key, if state::form_get(s, key) == "1" then "0" else "1")
+        return true
+    end
+    ;; przełączniki ustawień (flag niesie nowy stan)
+    if string_starts_with(id, "tg:") is
+        let key: string = string_slice(id, 3, string_len(id))
+        data::set_cfg(s.d, key, if flag then "1" else "0")
+        if key == "keys.save" is
+            if flag is state::keys_save(s) else is util::run("rm -f " + util::sq(db::data_dir() + "/keys.tsv")) end
+        end
+        return true
+    end
+    ;; ── rozmowa ──
+    if id == "chat:more" is
+        s.chat_limit += 40
+        return true
+    end
+    if id == "chat:clear" is
+        if confirmed(s, id) is
+            db::remove_where(s.d.msgs, data::M_PROJ, to_string(s.proj))
+            data::audit(s.d, "rozmowa wyczyszczona", data::project_name(s.d, s.proj), "")
+            s.chat_limit = 40
+            state::say(s, "Wyczyszczono rozmowę projektu.")
+        end
+        return true
+    end
+    if string_starts_with(id, "copy:") is
+        clipboard(s, msg_text(s, id_of(id, "copy:")))
+        return true
+    end
+    if string_starts_with(id, "togmsg:") is
+        let m: int = id_of(id, "togmsg:")
+        if db::exists(s.d.msgs, m) is
+            db::set(s.d.msgs, m, data::M_ON, if db::get(s.d.msgs, m, data::M_ON) == "1" then "0" else "1")
+        end
+        return true
+    end
+    if string_starts_with(id, "delmsg:") is
+        let m: int = id_of(id, "delmsg:")
+        if db::exists(s.d.msgs, m) is db::remove(s.d.msgs, m) end
+        return true
+    end
+    if id == "pick:proj" is
+        s.proj = data::project_by_name(s.d, text)
+        s.chat_limit = 40
+        s.scroll_end = true
+        s.actions = []
+        return true
+    end
+    if id == "pick:engine" is
+        data::set_cfg(s.d, "engine", text)
+        s.models = []
+        s.models_engine = ""
+        s.models_note = ""
+        flow::load_models(app, s)
+        return true
+    end
+    if id == "pick:model" is
+        if text == "(domyślny)" is
+            data::set_cfg(s.d, "model." + state::cur_engine(s), "")
+        else if text != "(wczytaj modele)" is
+            data::set_cfg(s.d, "model." + state::cur_engine(s), text)
+        end
+        return true
+    end
+    if id == "pick:theme" is
+        data::set_cfg(s.d, "theme", text)
+        apply_theme(app, s)
+        return true
+    end
+    if id == "models:refresh" is
+        flow::load_models(app, s)
+        return true
+    end
+    ;; ── działania proponowane przez AI ──
+    if string_starts_with(id, "act_ok:") is
+        apply_action(app, s, id_of(id, "act_ok:"))
+        return true
+    end
+    if string_starts_with(id, "act_no:") is
+        let i: int = id_of(id, "act_no:")
+        let mut rest: [agent::Action] = []
+        let mut j: int = 0
+        while j < array_len(s.actions) is
+            if j != i is rest = array_push(rest, s.actions[j]) end
+            j += 1
+        end
+        s.actions = rest
+        return true
+    end
+    if id == "act_all" is
+        let n: int = array_len(s.actions)
+        let mut k: int = 0
+        while k < n is
+            apply_action(app, s, 0)
+            k += 1
+        end
+        return true
+    end
+    if id == "act_clear" is
+        s.actions = []
+        return true
+    end
+    ;; ── projekty ──
+    if id == "proj:new" is
+        let p: int = data::add_project(s.d, state::form_get(s, "proj.name"), state::form_get(s, "proj.desc"))
+        if p > 0 is
+            s.proj = p
+            state::form_reset(s, "proj.")
+            state::form_reset(s, "card.")
+            state::say(s, "Utworzono projekt.")
+        else is
+            state::warn(s, "Podaj unikalną nazwę projektu.")
+        end
+        return true
+    end
+    if string_starts_with(id, "proj:open:") is
+        s.proj = id_of(id, "proj:open:")
+        state::form_reset(s, "card.")
+        s.chat_limit = 40
+        s.actions = []
+        return true
+    end
+    if string_starts_with(id, "proj:del:") is
+        if confirmed(s, id) is
+            let p: int = id_of(id, "proj:del:")
+            if data::delete_project(s.d, p) is
+                if s.proj == p is s.proj = data::default_project(s.d) end
+                state::form_reset(s, "card.")
+                state::say(s, "Usunięto projekt.")
+            else is
+                state::warn(s, "Projektu „Ogólny” nie można usunąć.")
+            end
+        end
+        return true
+    end
+    if id == "card:save" is
+        db::set_many(s.d.projects, s.proj, [data::P_STATUS, data::P_PRIO, data::P_LAST, data::P_NEXT, data::P_DUE, data::P_LINKS],
+            [state::form_get(s, "card.status"), state::form_get(s, "card.prio"), state::form_get(s, "card.last"), state::form_get(s, "card.next"), state::form_get(s, "card.due"), state::form_get(s, "card.links")])
+        data::audit(s.d, "karta zapisana", data::project_name(s.d, s.proj), "")
+        state::say(s, "Zapisano kartę projektu.")
+        return true
+    end
+    if id == "rag:consent" is
+        db::set(s.d.projects, s.proj, data::P_RAGOK, if flag then "1" else "0")
+        return true
+    end
+    if id == "rag:add_file" is
+        let path: string = string_trim(state::form_get(s, "rag.path"))
+        let body: string = ctx::read_document(path)
+        if body == "" is
+            state::warn(s, "Nie udało się wczytać pliku (brak pliku, pusty albo za duży).")
+        else is
+            data::add_rag(s.d, s.proj, util::file_name(path), body)
+            state::form_reset(s, "rag.")
+            state::say(s, "Dodano dokument.")
+        end
+        return true
+    end
+    if id == "rag:add_text" is
+        let nm: string = if string_trim(state::form_get(s, "rag.name")) == "" then "Notatka" else string_trim(state::form_get(s, "rag.name"))
+        if string_trim(state::form_get(s, "rag.text")) == "" is
+            state::warn(s, "Wklej tekst dokumentu.")
+        else is
+            data::add_rag(s.d, s.proj, nm, state::form_get(s, "rag.text"))
+            state::form_reset(s, "rag.")
+            state::say(s, "Dodano dokument.")
+        end
+        return true
+    end
+    if string_starts_with(id, "rag:tog:") is
+        let r: int = id_of(id, "rag:tog:")
+        if db::exists(s.d.rag, r) is db::set(s.d.rag, r, data::R_ON, if db::get(s.d.rag, r, data::R_ON) == "1" then "0" else "1") end
+        return true
+    end
+    if string_starts_with(id, "rag:del:") is
+        let r: int = id_of(id, "rag:del:")
+        if db::exists(s.d.rag, r) is db::remove(s.d.rag, r) end
+        return true
+    end
+    ;; ── pamięć ──
+    if id == "mem:add" || id == "mem:save" is
+        let proj: int = -1
+        if id == "mem:save" is
+            data::edit_mem(s.d, s.edit_mem, state::form_get(s, "mem.cat"), state::form_get(s, "mem.key"), state::form_get(s, "mem.val"))
+            s.edit_mem = 0
+            state::form_reset(s, "mem.c")
+            state::form_reset(s, "mem.k")
+            state::form_reset(s, "mem.v")
+            state::say(s, "Zapisano zmiany.")
+        else is
+            let cat: string = if string_trim(state::form_get(s, "mem.cat")) == "" then "FAKT" else state::form_get(s, "mem.cat")
+            if data::add_mem(s.d, cat, state::form_get(s, "mem.key"), state::form_get(s, "mem.val"), "ręcznie", proj) > 0 is
+                state::form_reset(s, "mem.c")
+                state::form_reset(s, "mem.k")
+                state::form_reset(s, "mem.v")
+                state::say(s, "Dodano do pamięci.")
+            else is
+                state::warn(s, "Podaj klucz i wartość.")
+            end
+        end
+        return true
+    end
+    if id == "mem:cancel" is
+        s.edit_mem = 0
+        state::form_reset(s, "mem.c")
+        state::form_reset(s, "mem.k")
+        state::form_reset(s, "mem.v")
+        return true
+    end
+    if string_starts_with(id, "mem:edit:") is
+        let m: int = id_of(id, "mem:edit:")
+        if db::exists(s.d.mems, m) is
+            s.edit_mem = m
+            state::form_set(s, "mem.cat", db::get(s.d.mems, m, data::E_CAT))
+            state::form_set(s, "mem.key", db::get(s.d.mems, m, data::E_KEY))
+            state::form_set(s, "mem.val", db::get(s.d.mems, m, data::E_VAL))
+        end
+        return true
+    end
+    if string_starts_with(id, "mem:tog:") is
+        data::toggle_mem(s.d, id_of(id, "mem:tog:"))
+        return true
+    end
+    if string_starts_with(id, "mem:del:") is
+        data::delete_mem(s.d, id_of(id, "mem:del:"))
+        return true
+    end
+    if id == "mem:more" is
+        s.mem_more += 60
+        return true
+    end
+    if string_starts_with(id, "mem:pin:") is
+        data::toggle_pin(s.d, id_of(id, "mem:pin:"))
+        return true
+    end
+    if id == "mem:tidy" is
+        let n: int = data::consolidate(s.d)
+        state::say(s, if n == 0 then "Pamięć jest uporządkowana." else "Usunięto duplikaty: " + to_string(n))
+        return true
+    end
+    if id == "mem:export" is
+        db::ensure_dirs()
+        let err: string = backup::export_memory(s.d, util::home() + "/legendaryos-ai-pamiec.json")
+        if err == "" is state::say(s, "Zapisano ~/legendaryos-ai-pamiec.json") else is state::warn(s, err) end
+        return true
+    end
+    ;; ── zadania ──
+    if id == "task:add" is
+        let due: int = parse_due(s, state::form_get(s, "t.due"))
+        if due >= 0 is
+            let auto: bool = state::form_get(s, "t.auto") == "1"
+            if data::add_task(s.d, state::form_get(s, "t.title"), state::form_get(s, "t.prompt"), due, auto, s.proj, "ręcznie") > 0 is
+                state::form_reset(s, "t.")
+                state::say(s, "Dodano zadanie.")
+            else is
+                state::warn(s, "Podaj tytuł i polecenie (zadanie automatyczne wymaga terminu).")
+            end
+        end
+        return true
+    end
+    if string_starts_with(id, "task:run:") is
+        flow::run_task(app, s, id_of(id, "task:run:"))
+        return true
+    end
+    if string_starts_with(id, "task:done:") is
+        data::set_task_state(s.d, id_of(id, "task:done:"), "done", "")
+        return true
+    end
+    if string_starts_with(id, "task:copy:") is
+        clipboard(s, db::get(s.d.tasks, id_of(id, "task:copy:"), data::T_RESULT))
+        return true
+    end
+    if string_starts_with(id, "task:del:") is
+        db::remove(s.d.tasks, id_of(id, "task:del:"))
+        return true
+    end
+    ;; ── szturchnięcia ──
+    if id == "nudge:add" is
+        let n: int = flow::add_nudge(s, state::form_get(s, "n.name"), state::form_get(s, "n.goal"), s.proj, util::str_to_int_or(state::form_get(s, "n.interval"), 5))
+        if n > 0 is
+            state::form_reset(s, "n.")
+            state::say(s, "Szturchnięcie ruszy przy najbliższym cyklu.")
+        else is
+            state::warn(s, "Podaj cel.")
+        end
+        return true
+    end
+    if string_starts_with(id, "nudge:pause:") is
+        db::set(s.d.nudges, id_of(id, "nudge:pause:"), data::N_STATE, "paused")
+        return true
+    end
+    if string_starts_with(id, "nudge:resume:") is
+        let n: int = id_of(id, "nudge:resume:")
+        db::set_many(s.d.nudges, n, [data::N_STATE, data::N_NEXTAT, data::N_ERR], ["running", to_string(util::epoch()), ""])
+        return true
+    end
+    if string_starts_with(id, "nudge:now:") is
+        flow::nudge_step(app, s, id_of(id, "nudge:now:"))
+        return true
+    end
+    if string_starts_with(id, "nudge:del:") is
+        let n: int = id_of(id, "nudge:del:")
+        db::remove_where(s.d.steps, data::S_JOB, to_string(n))
+        db::remove(s.d.nudges, n)
+        return true
+    end
+    ;; ── Codex (konto ChatGPT) ──
+    if id == "codex:login" is
+        let a: List_Str = List_Str_new()
+        List_Str_push(a, "login")
+        App_task_run(app, "sys|codex", "codex", a)
+        List_Str_free(a)
+        s.codex_note = "Dokończ logowanie w przeglądarce (okno otworzy samo Codex)…"
+        return true
+    end
+    if id == "codex:status" is
+        let a: List_Str = List_Str_new()
+        List_Str_push(a, "login")
+        List_Str_push(a, "status")
+        App_task_run(app, "sys|codex", "codex", a)
+        List_Str_free(a)
+        s.codex_note = "Sprawdzam…"
+        return true
+    end
+    if id == "codex:logout" is
+        let a: List_Str = List_Str_new()
+        List_Str_push(a, "logout")
+        App_task_run(app, "sys|codex", "codex", a)
+        List_Str_free(a)
+        s.codex_note = "Wylogowuję…"
+        return true
+    end
+    ;; ── Google ──
+    if id == "g:save" is
+        if string_trim(state::form_get(s, "g.id")) != "" is state::key_set(s, "google:id", string_trim(state::form_get(s, "g.id"))) end
+        if string_trim(state::form_get(s, "g.secret")) != "" is state::key_set(s, "google:secret", string_trim(state::form_get(s, "g.secret"))) end
+        state::form_reset(s, "g.id")
+        state::form_reset(s, "g.secret")
+        s.g_note = "Zapisano dane OAuth."
+        return true
+    end
+    if id == "g:login" is
+        google::start_login(s)
+        return true
+    end
+    if id == "g:finish" is
+        google::finish_login(app, s, state::form_get(s, "g.paste"))
+        state::form_reset(s, "g.paste")
+        return true
+    end
+    if id == "g:logout" is
+        google::logout(app, s)
+        return true
+    end
+    if id == "g:drive" is
+        google::request(app, s, "drive")
+        return true
+    end
+    if id == "g:mail" is
+        google::request(app, s, "mail")
+        return true
+    end
+    if id == "g:mail_rag" is
+        google::mail_to_rag(s)
+        return true
+    end
+    if string_starts_with(id, "g:import:") is
+        google::request(app, s, "import:" + string_slice(id, 9, string_len(id)))
+        return true
+    end
+    ;; ── połączenia ──
+    if string_starts_with(id, "eng:use:") is
+        let eng: string = string_slice(id, 8, string_len(id))
+        let sp: engine::Spec = engine::spec_of(eng)
+        if sp.kind == "codex" is
+            data::set_cfg(s.d, "model." + eng, string_trim(state::form_get(s, "cmodel")))
+        end
+        if sp.editable is
+            let b: string = string_trim(state::form_get(s, "base." + eng))
+            let problem: string = engine::check_base(b)
+            if problem != "" is
+                state::warn(s, problem)
+                return true
+            end
+            data::set_cfg(s.d, "base." + eng, b)
+        end
+        let k: string = string_trim(state::form_get(s, "key." + eng))
+        if k != "" is
+            state::key_set(s, eng, k)
+            state::form_set(s, "key." + eng, "")
+        end
+        if state::cur_engine(s) != eng is
+            data::set_cfg(s.d, "engine", eng)
+            s.models = []
+            s.models_engine = ""
+        end
+        state::say(s, "Silnik: " + eng)
+        flow::load_models(app, s)
+        return true
+    end
+    if id == "keys:forget" is
+        if confirmed(s, id) is
+            state::keys_forget(s)
+            state::say(s, "Zapomniano klucze.")
+        end
+        return true
+    end
+    ;; ── ustawienia i kopia ──
+    if id == "set:save" is
+        save_settings(s)
+        return true
+    end
+    if id == "bk:export" is
+        let err: string = backup::export_all(s.d, string_trim(state::form_get(s, "bk.path")))
+        if err == "" is state::say(s, "Zapisano kopię (bez kluczy API).") else is state::warn(s, err) end
+        return true
+    end
+    if id == "bk:import" is
+        let r: string = backup::import_all(s.d, string_trim(state::form_get(s, "bk.path")))
+        state::say(s, r)
+        return true
+    end
+    if id == "bk:wipe" is
+        if confirmed(s, id) is
+            backup::wipe(s.d)
+            s.proj = data::default_project(s.d)
+            s.actions = []
+            state::form_reset(s, "")
+            state::say(s, "Usunięto wszystkie dane.")
+        end
+        return true
+    end
+    return false
+end
+
+fn main() is
+    let s: state::St = state::st_new(VERSION)
+    state::keys_load(s)
+    let app: App = app_new("LegendaryOS AI", WIN_W, WIN_H)
+    App_set_css(app, ui::css())
+    App_set_tick(app, TICK_MS)
+    apply_theme(app, s)
+    let mut root: Element = screens::build(app, s)
+    while App_running(app) is
+        let ms: List_Message = App_frame1(app, root)
+        let n: int = List_Message_len(ms)
+        let mut changed: bool = false
+        let mut i: int = 0
+        while i < n is
+            let m: Message = List_Message_get(ms, i)
+            let id: string = string_slice(Message_get_id(m), 0, string_len(Message_get_id(m)))
+            let text: string = string_slice(Message_get_text(m), 0, string_len(Message_get_text(m)))
+            let text2: string = string_slice(Message_get_text2(m), 0, string_len(Message_get_text2(m)))
+            let idx: int = Message_get_idx(m)
+            let flag: bool = Message_get_flag(m)
+            if update(app, s, id, text, text2, idx, flag) is changed = true end
+            i += 1
+        end
+        List_Message_free(ms)
+        flow::tick(app, s)
+        if s.toast != "" && time_ms() >= s.toast_until is
+            s.toast = ""
+            changed = true
+        end
+        if s.dirty is changed = true end
+        if changed is
+            let fresh: Element = screens::build(app, s)
+            Element_free(root)
+            root = fresh
+            if s.scroll_end && s.screen == "chat" is
+                App_scroll_set(app, App_get_main(app), "chat", 1000000000.0)
+                s.scroll_end = false
+            end
+        end
+    end
+    Element_free(root)
+    engine::cleanup_tmp()
+end

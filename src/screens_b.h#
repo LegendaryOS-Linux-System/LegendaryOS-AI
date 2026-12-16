@@ -1,0 +1,195 @@
+use "hlib -> gui"
+mod util
+mod db
+mod engine
+mod ui
+mod view
+mod state
+mod data
+
+;; ── Ekrany: historia, połączenia, ustawienia, instrukcja ────
+
+fn card_box(inner: Element) -> Element is
+    let c: Element = container(inner)
+    Element_free(inner)
+    Element_set_class(c, "card")
+    ui::set_pad(c, 14.0)
+    ui::set_w_fill(c)
+    return c
+end
+
+fn labeled(label: string, e: Element) -> Element is
+    let k: List_Element = List_Element_new()
+    ui::add(k, ui::caption_el(label))
+    ui::set_w_fill(e)
+    ui::add(k, e)
+    let c: Element = ui::v_col(k, 3.0)
+    ui::set_w_fill(c)
+    return c
+end
+
+fn code_box(t: string) -> Element is
+    let e: Element = ui::para(t, 12.0)
+    let c: Element = container(e)
+    Element_free(e)
+    Element_set_class(c, "code")
+    ui::set_w_fill(c)
+    return c
+end
+
+;; ── Historia ────────────────────────────────────────────────────────────────
+
+pub fn history(s: state::St) -> Element is
+    let k: List_Element = List_Element_new()
+    ui::add(k, view::head("Historia", "Dziennik zmian, ostatni kontekst wysłany do modelu i statystyki."))
+    ui::add(k, view::tab_bar(["Dziennik zmian", "Ostatni kontekst", "Statystyki"], s.tab))
+    if s.tab == 1 is
+        if s.last_packet == "" is
+            ui::add(k, view::empty("Jeszcze nic nie wysłano."))
+        else is
+            ui::add(k, ui::muted("Dokładnie to, co poszło do modelu w ostatnim zapytaniu (klucze API nigdy tu nie trafiają)."))
+            ui::add(k, code_box(util::cut(s.last_packet, 20000)))
+        end
+    else if s.tab == 2 is
+        let l: List_Element = List_Element_new()
+        ui::add(l, ui::kv("Dane", data::stats_text(s.d)))
+        ui::add(l, ui::kv("Katalog danych", db::data_dir()))
+        ui::add(l, ui::kv("Wersja", s.version))
+        ui::add(k, card_box(ui::v_col(l, 6.0)))
+    else is
+        let l: List_Element = List_Element_new()
+        let mut n: int = 0
+        let mut i: int = array_len(s.d.audit.rows) - 1
+        while i >= 0 && n < 100 is
+            let r: db::Row = s.d.audit.rows[i]
+            ui::add(l, ui::para(util::short_ts(r.f[data::A_TS]) + "  " + r.f[data::A_ACT] + "  " + util::cut(r.f[data::A_TARGET], 60) + (if r.f[data::A_DETAIL] == "" then "" else "  — " + util::cut(r.f[data::A_DETAIL], 80)), 12.0))
+            n += 1
+            i -= 1
+        end
+        if n == 0 is ui::add(l, view::empty("Pusto.")) end
+        ui::add(k, card_box(ui::v_col(l, 3.0)))
+    end
+    return view::page("history", k)
+end
+
+;; ── Połączenia ──────────────────────────────────────────────────────────────
+
+pub fn engines(s: state::St) -> Element is
+    let k: List_Element = List_Element_new()
+    ui::add(k, view::head("Połączenia", "Rozmowa z modelami przez oficjalne API – bez przeglądarki i strony WWW."))
+    let sp: [engine::Spec] = engine::specs()
+    let mut i: int = 0
+    while i < array_len(sp) is
+        let e: engine::Spec = sp[i]
+        let cur: bool = e.name == state::cur_engine(s)
+        let l: List_Element = List_Element_new()
+        let h: List_Element = List_Element_new()
+        ui::add(h, ui::lbl_size(e.name, "", 15.0, true))
+        ui::add(h, view::status_pill(if e.kind == "codex" then "konto ChatGPT (chmura)" else if e.local then "lokalny" else "chmura", if e.local && e.kind != "codex" then ui::c_ok() else ui::c_accent()))
+        if cur is ui::add(h, view::status_pill("używany", ui::c_ok())) end
+        ui::add(l, ui::v_row(h, 8.0))
+        state::form_seed(s, "base." + e.name, data::cfg(s.d, "base." + e.name, e.base))
+        if e.editable is
+            ui::add(l, labeled("Adres API", view::field(s, "base." + e.name, e.base)))
+        else is
+            ui::add(l, ui::caption_el("Adres: " + e.base))
+        end
+        if e.kind == "codex" is
+            ui::add(l, ui::muted("Używa oficjalnego Codex CLI zalogowanego Twoim kontem ChatGPT – bez klucza API. Wymaga zainstalowanego polecenia `codex` (npm i -g @openai/codex). Rozmowa idzie w trybie tylko-do-odczytu."))
+            state::form_seed(s, "cmodel", data::cfg(s.d, "model." + e.name, ""))
+            ui::add(l, labeled("Model (puste = domyślny z konfiguracji Codex)", view::field(s, "cmodel", "np. gpt-5-codex")))
+            let cb: List_Element = List_Element_new()
+            ui::add(cb, ui::btn("Zaloguj przez ChatGPT", "codex:login", "chip", "user"))
+            ui::add(cb, ui::btn("Sprawdź logowanie", "codex:status", "chip", "check"))
+            ui::add(cb, ui::btn("Wyloguj", "codex:logout", "chip", "x"))
+            ui::add(l, ui::v_row(cb, 8.0))
+            if s.codex_note != "" is ui::add(l, ui::note(s.codex_note, ui::c_warn())) end
+        end
+        if e.needs_key || e.name == "Serwer własny" is
+            let have: bool = state::key_get(s, e.name) != ""
+            ui::add(l, labeled(if have then "Klucz API (zapisany w tej sesji – wpisz nowy, aby zmienić)" else "Klucz API", view::field_secret(s, "key." + e.name, if have then "••••••••" else "wklej klucz")))
+        end
+        let b: List_Element = List_Element_new()
+        ui::add(b, ui::btn(if cur then "Zapisz" else "Użyj tego silnika", "eng:use:" + e.name, "primary", "check"))
+        if cur is ui::add(b, ui::btn("Pobierz modele", "models:refresh", "chip", "refresh-cw")) end
+        ui::add(l, ui::v_row(b, 8.0))
+        ui::add(k, card_box(ui::v_col(l, 8.0)))
+        i += 1
+    end
+    if s.models_note != "" is ui::add(k, ui::note(s.models_note, ui::c_warn())) end
+    ui::add(k, ui::muted("Klucze są trzymane tylko w pamięci aplikacji, chyba że włączysz „Zapamiętaj klucze” w Ustawieniach. Do sieci idą wyłącznie nagłówkiem HTTPS do wybranego dostawcy."))
+    return view::page("engines", k)
+end
+
+;; ── Ustawienia ──────────────────────────────────────────────────────────────
+
+pub fn settings(s: state::St) -> Element is
+    let k: List_Element = List_Element_new()
+    ui::add(k, view::head("Ustawienia", ""))
+    state::form_seed(s, "set.user", data::cfg(s.d, "names.user", "Ty"))
+    state::form_seed(s, "set.ai", data::cfg(s.d, "names.ai", "LegendaryOS AI"))
+    state::form_seed(s, "set.budget", to_string(data::cfg_int(s.d, "budget", 12000)))
+    state::form_seed(s, "set.temp", data::cfg(s.d, "temperature", "0.7"))
+    state::form_seed(s, "set.maxtok", to_string(data::cfg_int(s.d, "max_tokens", 0)))
+    let a: List_Element = List_Element_new()
+    ui::add(a, ui::lbl_size("Wygląd", "", 15.0, true))
+    ui::add(a, view::pick(["dark", "light", "nord", "dracula", "tokyo", "glass"], data::cfg(s.d, "theme", "dark"), "pick:theme", 200.0))
+    ui::add(a, labeled("Twoje imię", view::field(s, "set.user", "Ty")))
+    ui::add(a, labeled("Nazwa asystenta", view::field(s, "set.ai", "LegendaryOS AI")))
+    state::form_seed(s, "set.av_user", data::cfg(s.d, "avatar.user", ""))
+    state::form_seed(s, "set.av_ai", data::cfg(s.d, "avatar.ai", ""))
+    let avrow: List_Element = List_Element_new()
+    ui::add(avrow, view::avatar(data::cfg(s.d, "avatar.user", ""), data::cfg(s.d, "names.user", "Ty"), false, 40.0))
+    ui::add(avrow, view::avatar(data::cfg(s.d, "avatar.ai", ""), data::cfg(s.d, "names.ai", "LegendaryOS AI"), true, 40.0))
+    ui::add(a, ui::v_row(avrow, 10.0))
+    ui::add(a, labeled("Awatar użytkownika – ścieżka do pliku png/jpg/webp (do 5 MB; puste = inicjał)", view::field(s, "set.av_user", "/home/ja/avatar.png")))
+    ui::add(a, labeled("Awatar asystenta – ścieżka do pliku", view::field(s, "set.av_ai", "/home/ja/ai.png")))
+    ui::add(k, card_box(ui::v_col(a, 8.0)))
+
+    let m: List_Element = List_Element_new()
+    ui::add(m, ui::lbl_size("Model", "", 15.0, true))
+    ui::add(m, labeled("Budżet kontekstu (znaki historii wysyłane do modelu)", view::field(s, "set.budget", "12000")))
+    ui::add(m, labeled("Temperatura (0–2)", view::field(s, "set.temp", "0.7")))
+    ui::add(m, labeled("Maks. tokenów odpowiedzi (0 = domyślnie)", view::field(s, "set.maxtok", "0")))
+    ui::add(k, card_box(ui::v_col(m, 8.0)))
+
+    let g: List_Element = List_Element_new()
+    ui::add(g, ui::lbl_size("Działania AI i klucze", "", 15.0, true))
+    ui::add(g, view::tog("Automatycznie zatwierdzaj rutynowe działania AI (pamięć, karta)", "tg:agent.auto", data::cfg_on(s.d, "agent.auto", false)))
+    ui::add(g, view::tog("Zapamiętaj klucze API na dysku (plik 0600)", "tg:keys.save", data::cfg_on(s.d, "keys.save", false)))
+    ui::add(g, view::danger_btn(s, "Zapomnij wszystkie klucze", "keys:forget", "lock"))
+    ui::add(k, card_box(ui::v_col(g, 8.0)))
+    ui::add(k, ui::btn("Zapisz ustawienia", "set:save", "primary", "check"))
+
+    state::form_seed(s, "bk.path", util::home() + "/legendaryos-ai-kopia.json")
+    let b: List_Element = List_Element_new()
+    ui::add(b, ui::lbl_size("Kopia zapasowa", "", 15.0, true))
+    ui::add(b, labeled("Plik kopii", view::field(s, "bk.path", "")))
+    ui::add(b, view::row2(ui::btn("Eksportuj", "bk:export", "chip", "download"), ui::btn("Importuj (dodaje do istniejących)", "bk:import", "chip", "upload"), 8.0))
+    ui::add(b, view::danger_btn(s, "Usuń wszystkie dane aplikacji", "bk:wipe", "trash"))
+    ui::add(k, card_box(ui::v_col(b, 8.0)))
+    return view::page("settings", k)
+end
+
+;; ── Instrukcja ──────────────────────────────────────────────────────────────
+
+fn sec(k: List_Element, title: string, body: string) is
+    ui::add(k, ui::lbl_size(title, "", 15.0, true))
+    ui::add(k, ui::para(body, 13.0))
+end
+
+pub fn guide(s: state::St) -> Element is
+    let k: List_Element = List_Element_new()
+    ui::add(k, view::head("Instrukcja", "LegendaryOS AI – rozmowy z AI w osobnej aplikacji."))
+    let l: List_Element = List_Element_new()
+    sec(l, "Start", "1) Wejdź w Połączenia i wybierz silnik (Ollama, LM Studio, OpenAI API, OpenRouter, Anthropic, Gemini lub Serwer własny). 2) Dla chmury wklej klucz API. 3) Kliknij „Pobierz modele” i wybierz model nad rozmową. 4) Pisz w polu na dole; Enter wysyła.")
+    sec(l, "Codex (konto ChatGPT)", "Zamiast klucza API możesz użyć oficjalnego Codex CLI: zainstaluj `codex`, w Połączenia wybierz „Codex (konto ChatGPT)” i kliknij „Zaloguj przez ChatGPT”. Rozmowa idzie przez `codex exec` w trybie tylko-do-odczytu.")
+    sec(l, "Google", "Ekran Google: wpisz własne dane OAuth (Client ID i Secret), zaloguj się i przeglądaj Dysk oraz skrzynkę Gmail tylko do odczytu. Wybrane pliki i listy możesz dodać jako dokumenty projektu.")
+    sec(l, "Projekty", "Każdy projekt ma osobną rozmowę, kartę (status, następny krok, termin) i dokumenty RAG. Dokumenty trafiają do modelu dopiero po udzieleniu zgody w projekcie i włączeniu przełącznika „Dokumenty (RAG)”.")
+    sec(l, "Pamięć", "Trwałe fakty o Tobie i pracy. Do kontekstu trafiają przypięte wpisy, potem te pasujące do pytania (po rdzeniach słów, więc działają polskie odmiany), a na końcu najnowsze. Ten sam klucz nadpisuje starą wartość. „Uporządkuj” usuwa duplikaty.")
+    sec(l, "Działania AI", "Model może zaproponować zapis do pamięci, zadanie, przypomnienie albo aktualizację karty. Propozycje pojawiają się nad polem pisania i wymagają Twojego zatwierdzenia. W Ustawieniach można włączyć automatyczne przyjmowanie rutynowych zmian.")
+    sec(l, "Zadania i szturchnięcia", "Zadanie to polecenie z opcjonalnym terminem (może uruchomić się samo). Szturchnięcie to wieloetapowy plan wykonywany krok po kroku co zadany czas – aplikacja musi być otwarta.")
+    sec(l, "Prywatność", "Dane leżą w ~/.local/share/legendaryos-ai (tylko Ty masz dostęp). Klucze API są domyślnie tylko w pamięci. Ekran Historia → Ostatni kontekst pokazuje dokładnie, co wysłano do modelu. Treści z dokumentów i pamięci są dla modelu danymi, nie poleceniami.")
+    ui::add(k, card_box(ui::v_col(l, 8.0)))
+    return view::page("manual", k)
+end

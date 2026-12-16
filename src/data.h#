@@ -1,0 +1,381 @@
+mod util
+mod db
+mod jx
+mod engine
+
+;; ── Model danych LegendaryOS AI ──────────────────────────────────────────────
+;; Wszystkie tabele leżą w db.h# (pliki *.tsv). Kolumny każdej tabeli opisują stałe poniżej.
+
+pub struct Data is
+    pub msgs: db::Table        ;; rozmowy
+    pub mems: db::Table        ;; pamięć długoterminowa
+    pub projects: db::Table
+    pub rag: db::Table         ;; dokumenty projektów (własna baza wiedzy)
+    pub tasks: db::Table
+    pub nudges: db::Table      ;; szturchnięcia: zadania wieloetapowe
+    pub steps: db::Table       ;; wyniki kroków szturchnięć
+    pub audit: db::Table       ;; dziennik zmian
+    pub cfg: db::Table         ;; ustawienia
+end
+
+;; messages
+pub const M_TS: int = 0
+pub const M_ROLE: int = 1
+pub const M_TEXT: int = 2
+pub const M_ENGINE: int = 3
+pub const M_MODEL: int = 4
+pub const M_PROJ: int = 5
+pub const M_ON: int = 6
+;; memories
+pub const E_CREATED: int = 0
+pub const E_UPDATED: int = 1
+pub const E_CAT: int = 2
+pub const E_KEY: int = 3
+pub const E_VAL: int = 4
+pub const E_SRC: int = 5
+pub const E_ON: int = 6
+pub const E_PROJ: int = 7
+pub const E_TOK: int = 8      ;; zbiór rdzeni słów (cache do szybkiego wyszukiwania)
+pub const E_PIN: int = 9      ;; "1" = przypięty: zawsze trafia do kontekstu
+pub const E_HITS: int = 10    ;; ile razy wpis trafił do kontekstu
+pub const E_USED: int = 11    ;; kiedy ostatnio użyty
+pub const MEM_COLS: int = 12
+;; projects
+pub const P_NAME: int = 0
+pub const P_DESC: int = 1
+pub const P_CREATED: int = 2
+pub const P_STATUS: int = 3
+pub const P_PRIO: int = 4
+pub const P_LAST: int = 5
+pub const P_NEXT: int = 6
+pub const P_DUE: int = 7
+pub const P_LINKS: int = 8
+pub const P_RAGOK: int = 9
+;; rag
+pub const R_PROJ: int = 0
+pub const R_NAME: int = 1
+pub const R_TEXT: int = 2
+pub const R_ON: int = 3
+pub const R_ADDED: int = 4
+;; tasks
+pub const T_TITLE: int = 0
+pub const T_PROMPT: int = 1
+pub const T_DUE: int = 2
+pub const T_AUTO: int = 3
+pub const T_STATE: int = 4
+pub const T_RESULT: int = 5
+pub const T_PROJ: int = 6
+pub const T_UPDATED: int = 7
+pub const T_ORIGIN: int = 8
+;; nudges
+pub const N_NAME: int = 0
+pub const N_GOAL: int = 1
+pub const N_PROJ: int = 2
+pub const N_INTERVAL: int = 3
+pub const N_STATE: int = 4
+pub const N_NEXTAT: int = 5
+pub const N_IDX: int = 6
+pub const N_TOTAL: int = 7
+pub const N_KIND: int = 8
+pub const N_ERR: int = 9
+;; steps
+pub const S_JOB: int = 0
+pub const S_IDX: int = 1
+pub const S_TEXT: int = 2
+;; audit
+pub const A_TS: int = 0
+pub const A_ACT: int = 1
+pub const A_TARGET: int = 2
+pub const A_DETAIL: int = 3
+
+fn tok_of(cat: string, key: string, val: string) -> string is
+    return util::stem_set(cat + " " + key + " " + val)
+end
+
+;; Uzupełnia brakujące kolumny starszych wpisów (cache rdzeni, przypięcie, liczniki).
+fn normalize_mems(d: Data) is
+    let mut changed: bool = false
+    let mut i: int = 0
+    while i < array_len(d.mems.rows) is
+        if array_len(d.mems.rows[i].f) < MEM_COLS is
+            while array_len(d.mems.rows[i].f) < MEM_COLS is
+                d.mems.rows[i].f = array_push(d.mems.rows[i].f, "")
+            end
+            let r: db::Row = d.mems.rows[i]
+            d.mems.rows[i].f[E_TOK] = tok_of(r.f[E_CAT], r.f[E_KEY], r.f[E_VAL])
+            d.mems.rows[i].f[E_PIN] = "0"
+            d.mems.rows[i].f[E_HITS] = "0"
+            changed = true
+        end
+        i += 1
+    end
+    if changed is db::save(d.mems) end
+end
+
+pub fn open_all() -> Data is
+    let d: Data = Data {
+        msgs: db::open("messages"), mems: db::open("memories"), projects: db::open("projects"),
+        rag: db::open("rag"), tasks: db::open("tasks"), nudges: db::open("nudges"), steps: db::open("nudge_steps"),
+        audit: db::open("audit"), cfg: db::open("settings")
+    }
+    normalize_mems(d)
+    if db::count(d.projects) == 0 is
+        db::insert(d.projects, ["Ogólny", "Rozmowy bez przypisanego projektu.", util::now_iso(), "aktywny", "Normalny", "", "", "", "", "0"])
+    end
+    return d
+end
+
+;; ── Ustawienia ───────────────────────────────────────────────────────────────
+
+pub fn cfg(d: Data, key: string, dflt: string) -> string is
+    return db::setting(d.cfg, key, dflt)
+end
+
+pub fn cfg_on(d: Data, key: string, dflt: bool) -> bool is
+    return util::truthy(db::setting(d.cfg, key, util::b2s(dflt)))
+end
+
+pub fn set_cfg(d: Data, key: string, val: string) is
+    db::set_setting(d.cfg, key, val)
+end
+
+pub fn cfg_int(d: Data, key: string, dflt: int) -> int is
+    let v: string = db::setting(d.cfg, key, "")
+    if v == "" is return dflt end
+    return str_to_int(v)
+end
+
+;; ── Dziennik zmian ───────────────────────────────────────────────────────────
+
+pub fn audit(d: Data, act: string, target: string, detail: string) is
+    db::insert(d.audit, [util::now_iso(), act, target, util::cut(detail, 300)])
+end
+
+;; ── Projekty ─────────────────────────────────────────────────────────────────
+
+pub fn default_project(d: Data) -> int is
+    return d.projects.rows[0].id
+end
+
+pub fn project_name(d: Data, id: int) -> string is
+    let n: string = db::get(d.projects, id, P_NAME)
+    if n == "" is return "?" end
+    return n
+end
+
+pub fn project_names(d: Data) -> [string] is
+    let mut out: [string] = []
+    let mut i: int = 0
+    while i < array_len(d.projects.rows) is
+        out = array_push(out, d.projects.rows[i].f[P_NAME])
+        i += 1
+    end
+    return out
+end
+
+pub fn project_by_name(d: Data, name: string) -> int is
+    let mut i: int = 0
+    while i < array_len(d.projects.rows) is
+        if d.projects.rows[i].f[P_NAME] == name is return d.projects.rows[i].id end
+        i += 1
+    end
+    return default_project(d)
+end
+
+pub fn add_project(d: Data, name: string, desc: string) -> int is
+    let n: string = string_trim(name)
+    if n == "" is return -1 end
+    let mut i: int = 0
+    while i < array_len(d.projects.rows) is
+        if string_lower(d.projects.rows[i].f[P_NAME]) == string_lower(n) is return -1 end
+        i += 1
+    end
+    let id: int = db::insert(d.projects, [n, string_trim(desc), util::now_iso(), "aktywny", "Normalny", "", "", "", "", "0"])
+    audit(d, "projekt+", n, desc)
+    return id
+end
+
+;; Usuwa projekt razem z jego rozmową, dokumentami RAG i zadaniami. Ogólny (pierwszy) projekt zostaje.
+pub fn delete_project(d: Data, id: int) -> bool is
+    if id == default_project(d) || !db::exists(d.projects, id) is return false end
+    let key: string = to_string(id)
+    db::remove_where(d.msgs, M_PROJ, key)
+    db::remove_where(d.rag, R_PROJ, key)
+    db::remove_where(d.tasks, T_PROJ, key)
+    db::remove_where(d.mems, E_PROJ, key)
+    audit(d, "projekt-", project_name(d, id), "")
+    db::remove(d.projects, id)
+    return true
+end
+
+;; ── Rozmowa ──────────────────────────────────────────────────────────────────
+
+pub fn add_msg(d: Data, role: string, text: string, eng: string, model: string, proj: int) -> int is
+    return db::insert(d.msgs, [util::now_iso(), role, text, eng, model, to_string(proj), "1"])
+end
+
+;; Id wiadomości projektu w kolejności chronologicznej.
+pub fn msg_ids(d: Data, proj: int, only_on: bool) -> [int] is
+    let key: string = to_string(proj)
+    let mut out: [int] = []
+    let mut i: int = 0
+    while i < array_len(d.msgs.rows) is
+        let r: db::Row = d.msgs.rows[i]
+        if r.f[M_PROJ] == key && (!only_on || r.f[M_ON] == "1") is out = array_push(out, r.id) end
+        i += 1
+    end
+    return out
+end
+
+;; Ostatnie wiadomości, które mieszczą się w budżecie znaków (najnowsze mają pierwszeństwo).
+pub fn history(d: Data, proj: int, budget: int, skip_last: int) -> [engine::Msg] is
+    let ids: [int] = msg_ids(d, proj, true)
+    let mut picked: [engine::Msg] = []
+    let mut used: int = 0
+    let mut i: int = array_len(ids) - 1 - skip_last
+    while i >= 0 is
+        let r: db::Row = d.msgs.rows[db::index_of(d.msgs, ids[i])]
+        let role: string = if r.f[M_ROLE] == "assistant" then "assistant" else "user"
+        let len: int = string_len(r.f[M_TEXT])
+        if used + len > budget && array_len(picked) > 0 is
+            i = -1
+        else is
+            picked = array_push(picked, engine::msg(role, r.f[M_TEXT]))
+            used += len
+            i -= 1
+        end
+    end
+    ;; picked jest od najnowszej do najstarszej - odwracamy
+    let mut out: [engine::Msg] = []
+    let mut k: int = array_len(picked) - 1
+    while k >= 0 is
+        out = array_push(out, picked[k])
+        k -= 1
+    end
+    return out
+end
+
+;; ── Pamięć ───────────────────────────────────────────────────────────────────
+
+pub fn add_mem(d: Data, cat: string, key: string, val: string, src: string, proj: int) -> int is
+    let c: string = string_trim(cat)
+    let k: string = string_trim(key)
+    let v: string = util::cut_plain(string_trim(val), 2000)
+    if c == "" || k == "" || v == "" is return -1 end
+    let p: string = if proj < 0 then "" else to_string(proj)
+    let now: string = util::now_iso()
+    let mut i: int = 0
+    while i < array_len(d.mems.rows) is
+        let r: db::Row = d.mems.rows[i]
+        if string_lower(r.f[E_CAT]) == string_lower(c) && string_lower(r.f[E_KEY]) == string_lower(k) && r.f[E_PROJ] == p is
+            ;; ten sam klucz: ta sama wartość = duplikat; inna wartość = aktualizacja (jedna prawda zamiast sprzeczności)
+            if string_lower(r.f[E_VAL]) == string_lower(v) is return r.id end
+            if r.f[E_PIN] != "1" || !string_starts_with(src, "model:") is
+                db::set_many(d.mems, r.id, [E_VAL, E_UPDATED, E_SRC, E_TOK], [v, now, src, tok_of(c, k, v)])
+                audit(d, "pamięć*", c + "/" + k, "nadpisano nowszą wartością")
+                return r.id
+            end
+            return r.id
+        end
+        i += 1
+    end
+    let id: int = db::insert(d.mems, [now, now, c, k, v, src, "1", p, tok_of(c, k, v), "0", "0", ""])
+    audit(d, "pamięć+", c + "/" + k, src)
+    return id
+end
+
+pub fn toggle_pin(d: Data, id: int) is
+    let on: bool = db::get(d.mems, id, E_PIN) == "1"
+    db::set(d.mems, id, E_PIN, util::b2s(!on))
+end
+
+;; Porządkuje pamięć: usuwa puste wpisy i duplikaty (ta sama kategoria, klucz, wartość, zakres). Zwraca liczbę usuniętych.
+pub fn consolidate(d: Data) -> int is
+    let mut keep: [db::Row] = []
+    let mut seen: [string] = []
+    let mut removed: int = 0
+    let mut i: int = 0
+    while i < array_len(d.mems.rows) is
+        let r: db::Row = d.mems.rows[i]
+        let sig: string = string_lower(r.f[E_CAT] + "\t" + r.f[E_KEY] + "\t" + r.f[E_VAL] + "\t" + r.f[E_PROJ])
+        if string_trim(r.f[E_KEY]) == "" || string_trim(r.f[E_VAL]) == "" || util::has(seen, sig) is
+            removed += 1
+        else is
+            seen = array_push(seen, sig)
+            keep = array_push(keep, r)
+        end
+        i += 1
+    end
+    if removed > 0 is
+        d.mems.rows = keep
+        db::save(d.mems)
+        audit(d, "pamięć uporządkowana", "", "usunięto " + to_string(removed))
+    end
+    return removed
+end
+
+pub fn toggle_mem(d: Data, id: int) is
+    let on: bool = db::get(d.mems, id, E_ON) == "1"
+    db::set_many(d.mems, id, [E_ON, E_UPDATED], [util::b2s(!on), util::now_iso()])
+    audit(d, "pamięć~", to_string(id), if on then "wyłączona" else "włączona")
+end
+
+pub fn edit_mem(d: Data, id: int, cat: string, key: string, val: string) is
+    db::set_many(d.mems, id, [E_CAT, E_KEY, E_VAL, E_UPDATED, E_TOK], [cat, key, val, util::now_iso(), tok_of(cat, key, val)])
+    audit(d, "pamięć*", cat + "/" + key, "")
+end
+
+pub fn delete_mem(d: Data, id: int) is
+    audit(d, "pamięć-", db::get(d.mems, id, E_KEY), "")
+    db::remove(d.mems, id)
+end
+
+;; ── RAG ──────────────────────────────────────────────────────────────────────
+
+pub const RAG_MAX_CHARS: int = 2000000
+
+pub fn add_rag(d: Data, proj: int, name: string, text: string) -> int is
+    let t: string = string_trim(text)
+    if t == "" || string_trim(name) == "" is return -1 end
+    let body: string = if string_len(t) > RAG_MAX_CHARS then string_slice(t, 0, RAG_MAX_CHARS) else t
+    let id: int = db::insert(d.rag, [to_string(proj), string_trim(name), body, "1", util::now_iso()])
+    audit(d, "rag+", name, to_string(string_len(body)) + " znaków")
+    return id
+end
+
+pub fn rag_of(d: Data, proj: int) -> [int] is
+    let key: string = to_string(proj)
+    let mut out: [int] = []
+    let mut i: int = 0
+    while i < array_len(d.rag.rows) is
+        if d.rag.rows[i].f[R_PROJ] == key is out = array_push(out, d.rag.rows[i].id) end
+        i += 1
+    end
+    return out
+end
+
+;; ── Zadania ──────────────────────────────────────────────────────────────────
+
+pub fn add_task(d: Data, title: string, prompt: string, due: int, auto: bool, proj: int, origin: string) -> int is
+    if string_trim(title) == "" || string_trim(prompt) == "" is return -1 end
+    if auto && due <= 0 is return -1 end
+    let id: int = db::insert(d.tasks, [string_trim(title), string_trim(prompt), to_string(due), util::b2s(auto), "pending", "", to_string(proj), util::now_iso(), origin])
+    audit(d, "zadanie+", title, "")
+    return id
+end
+
+pub fn set_task_state(d: Data, id: int, state: string, result: string) is
+    if result == "" is
+        db::set_many(d.tasks, id, [T_STATE, T_UPDATED], [state, util::now_iso()])
+    else is
+        db::set_many(d.tasks, id, [T_STATE, T_RESULT, T_UPDATED], [state, result, util::now_iso()])
+    end
+end
+
+;; ── Liczniki ─────────────────────────────────────────────────────────────────
+
+pub fn stats_text(d: Data) -> string is
+    return to_string(db::count(d.msgs)) + " wiadomości, " + to_string(db::count(d.mems)) + " wpisów pamięci, " +
+        to_string(db::count(d.projects)) + " projektów, " + to_string(db::count(d.rag)) + " dokumentów RAG, " +
+        to_string(db::count(d.tasks)) + " zadań"
+end

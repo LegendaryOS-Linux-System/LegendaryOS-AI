@@ -1,0 +1,419 @@
+use "hlib -> gui"
+mod util
+mod jx
+mod db
+mod engine
+mod agent
+mod data
+mod ctx
+mod state
+
+;; ── Przepływ zapytań do modeli ───────────────────────────────────────────────
+;; Wysyłanie rozmowy, zadań i szturchnięć jako zadania tła `curl` oraz obsługa ich wyników. Okno nie zamarza:
+;; wynik wraca do pętli głównej jako wiadomość "net|<rodzaj>|<nr>" z treścią w `text`, błędami w `text2` i kodem
+;; wyjścia curl w `idx`.
+
+fn find_pending(s: state::St, seq: int) -> int is
+    let mut i: int = 0
+    while i < array_len(s.pend) is
+        if s.pend[i].seq == seq is return i end
+        i += 1
+    end
+    return -1
+end
+
+fn drop_pending(s: state::St, seq: int) is
+    let mut keep: [state::Pending] = []
+    let mut i: int = 0
+    while i < array_len(s.pend) is
+        if s.pend[i].seq != seq is keep = array_push(keep, s.pend[i]) end
+        i += 1
+    end
+    s.pend = keep
+end
+
+pub fn has_kind(s: state::St, kind: string) -> bool is
+    let mut i: int = 0
+    while i < array_len(s.pend) is
+        if s.pend[i].kind == kind is return true end
+        i += 1
+    end
+    return false
+end
+
+pub fn busy_chat(s: state::St) -> bool is
+    return has_kind(s, "chat")
+end
+
+;; Sprawdza, czy silnik jest gotowy do użycia. "" = można, inaczej powód.
+pub fn ready_problem(s: state::St, c: engine::Conn, need_model: bool) -> string is
+    let sp: engine::Spec = engine::spec_of(c.engine)
+    if sp.kind == "codex" is return "" end
+    let base: string = engine::base_of(c)
+    let bad: string = engine::check_base(base)
+    if bad != "" is return bad end
+    if sp.needs_key && c.key == "" is return "Brak klucza API dla " + c.engine + " (ekran Połączenia)." end
+    if need_model && string_trim(c.model) == "" is return "Wybierz model (ekran Połączenia lub pasek nad rozmową)." end
+    return ""
+end
+
+;; Uruchamia zapytanie w tle. Zwraca numer zapytania.
+pub fn ask(app: App, s: state::St, kind: string, c: engine::Conn, ms: [engine::Msg], proj: int, user_text: string, ref_id: int) -> int is
+    let seq: int = state::next_seq(s)
+    let req: engine::Req = if kind == "models" then engine::models_request(c, seq) else engine::chat_request(c, ms, seq)
+    let mut args: List_Str = List_Str_new()
+    let mut i: int = 0
+    while i < array_len(req.args) is
+        List_Str_push(args, req.args[i])
+        i += 1
+    end
+    s.pend = array_push(s.pend, state::Pending { kind: kind, seq: seq, files: req.files, proj: proj, user_text: user_text, conn: c, ref_id: ref_id, started: time_ms() })
+    App_task_run(app, "net|" + kind + "|" + to_string(seq), req.prog, args)
+    List_Str_free(args)
+    s.dirty = true
+    return seq
+end
+
+pub fn cancel_chat(app: App, s: state::St) is
+    let mut i: int = 0
+    while i < array_len(s.pend) is
+        if s.pend[i].kind == "chat" is
+            App_task_cancel(app, "net|chat|" + to_string(s.pend[i].seq))
+            engine::rm_files(s.pend[i].files)
+            let seq: int = s.pend[i].seq
+            drop_pending(s, seq)
+            state::say(s, "Przerwano oczekiwanie na odpowiedź.")
+            return
+        end
+        i += 1
+    end
+end
+
+;; ── Rozmowa ──────────────────────────────────────────────────────────────────
+
+fn agent_on(s: state::St) -> bool is
+    return data::cfg_on(s.d, "agent.enabled", true)
+end
+
+pub fn ask_chat(app: App, s: state::St, user_text: string) is
+    let c: engine::Conn = state::cur_conn(s)
+    let problem: string = ready_problem(s, c, true)
+    if problem != "" is
+        state::warn(s, problem)
+        return
+    end
+    let budget: int = data::cfg_int(s.d, "budget", 30000)
+    let pk: ctx::Packet = ctx::build(s.d, c, s.proj, user_text, budget, agent_on(s))
+    s.last_packet = pk.dump
+    ask(app, s, "chat", c, pk.msgs, s.proj, user_text, 0)
+    s.status = "Czekam na " + c.engine + " / " + c.model + " …"
+end
+
+pub fn send(app: App, s: state::St, text: string) -> bool is
+    let t: string = string_trim(text)
+    if t == "" is return false end
+    if busy_chat(s) is
+        state::warn(s, "Poprzednie zapytanie jeszcze trwa.")
+        return false
+    end
+    let c: engine::Conn = state::cur_conn(s)
+    let problem: string = ready_problem(s, c, true)
+    if problem != "" is
+        state::warn(s, problem)
+        return false
+    end
+    data::add_msg(s.d, "user", t, c.engine, c.model, s.proj)
+    s.draft = ""
+    state::form_set(s, "composer", "")
+    s.scroll_end = true
+    ask_chat(app, s, t)
+    return true
+end
+
+;; Ponawia ostatnie pytanie (po błędzie) bez dublowania wiadomości użytkownika.
+pub fn retry(app: App, s: state::St) is
+    let ids: [int] = data::msg_ids(s.d, s.proj, true)
+    if array_len(ids) == 0 is return end
+    let last: int = ids[array_len(ids) - 1]
+    if db::get(s.d.msgs, last, data::M_ROLE) != "user" is
+        state::warn(s, "Nie ma pytania do ponowienia.")
+        return
+    end
+    if busy_chat(s) is return end
+    ask_chat(app, s, db::get(s.d.msgs, last, data::M_TEXT))
+end
+
+fn notify(title: string, body: string, sound: bool) is
+    util::run("(command -v notify-send >/dev/null 2>&1 && notify-send -a 'LegendaryOS AI' " + util::sq(title) + " " + util::sq(body) + ") 2>/dev/null &")
+    if sound is
+        util::run("(canberra-gtk-play -i alarm-clock-elapsed 2>/dev/null || paplay /usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga 2>/dev/null || printf '\\a') &")
+    end
+end
+
+pub fn notify_user(title: string, body: string, sound: bool) is
+    notify(title, body, sound)
+end
+
+fn finish_chat(app: App, s: state::St, p: state::Pending, r: engine::Reply) is
+    s.status = ""
+    if !r.ok is
+        state::warn(s, r.err)
+        s.status = "Błąd: " + r.err
+        return
+    end
+    let sp: agent::Split = agent::parse(r.text)
+    let shown: string = if sp.text == "" && array_len(sp.actions) > 0 then "(Zaproponowałem działania - zatwierdź je poniżej.)" else sp.text
+    data::add_msg(s.d, "assistant", shown, p.conn.engine, p.conn.model, p.proj)
+    s.scroll_end = true
+    if array_len(sp.actions) > 0 is
+        let who: string = "model:" + p.conn.engine + "/" + p.conn.model
+        let mut left: [agent::Action] = []
+        let mut applied: int = 0
+        let mut i: int = 0
+        while i < array_len(sp.actions) is
+            let a: agent::Action = sp.actions[i]
+            if data::cfg_on(s.d, "agent.auto", false) && agent::routine(a) is
+                let res: string = agent::apply(s.d, a, p.proj, who)
+                if string_starts_with(res, "OK") is applied += 1 end
+            else is
+                left = array_push(left, a)
+            end
+            i += 1
+        end
+        s.actions = left
+        s.action_proj = p.proj
+        if applied > 0 is state::say(s, "Zastosowano automatycznie " + to_string(applied) + " działań (zwykłe zapisy).") end
+    end
+    if data::cfg_on(s.d, "learn.auto", false) && p.user_text != "" is
+        ask(app, s, "learn", p.conn, agent::learn_prompt(p.user_text, r.text), p.proj, p.user_text, 0)
+    end
+end
+
+;; ── Zadania ──────────────────────────────────────────────────────────────────
+
+pub fn run_task(app: App, s: state::St, id: int) -> bool is
+    if !db::exists(s.d.tasks, id) is return false end
+    let st: string = db::get(s.d.tasks, id, data::T_STATE)
+    if st == "running" is return false end
+    let c: engine::Conn = state::cur_conn(s)
+    let problem: string = ready_problem(s, c, true)
+    if problem != "" is
+        state::warn(s, problem)
+        return false
+    end
+    let proj: int = db::get_int(s.d.tasks, id, data::T_PROJ)
+    let prompt: string = db::get(s.d.tasks, id, data::T_PROMPT)
+    let pk: ctx::Packet = ctx::build(s.d, c, proj, prompt, data::cfg_int(s.d, "budget", 30000), false)
+    ;; w zadaniu nie ma historii rozmowy: tylko prompt systemowy + polecenie
+    let ms: [engine::Msg] = [pk.msgs[0], engine::msg("user", "ZADANIE: " + db::get(s.d.tasks, id, data::T_TITLE) + "\n\n" + prompt)]
+    data::set_task_state(s.d, id, "running", "")
+    ask(app, s, "task", c, ms, proj, prompt, id)
+    state::say(s, "Zadanie uruchomione w tle.")
+    return true
+end
+
+;; ── Szturchnięcia (zadania wieloetapowe) ─────────────────────────────────────
+;; Krok 0: model rozpisuje cel na plan (lista JSON). Kolejne kroki wykonują się co `interval` minut; każdy dostaje
+;; wyniki poprzednich. Po ostatnim kroku powstaje podsumowanie.
+
+pub fn nudge_results(s: state::St, job: int) -> string is
+    let mut out: string = ""
+    let mut i: int = 0
+    while i < array_len(s.d.steps.rows) is
+        let r: db::Row = s.d.steps.rows[i]
+        if r.f[data::S_JOB] == to_string(job) is
+            out = out + "### Krok " + r.f[data::S_IDX] + "\n" + r.f[data::S_TEXT] + "\n\n"
+        end
+        i += 1
+    end
+    return out
+end
+
+pub fn plan_steps(s: state::St, job: int) -> [string] is
+    let raw: string = db::get(s.d.nudges, job, data::N_KIND)
+    return jx::string_array(raw)
+end
+
+pub fn nudge_step(app: App, s: state::St, job: int) -> bool is
+    if !db::exists(s.d.nudges, job) is return false end
+    let c: engine::Conn = state::cur_conn(s)
+    let problem: string = ready_problem(s, c, true)
+    if problem != "" is
+        state::warn(s, problem)
+        db::set(s.d.nudges, job, data::N_STATE, "paused")
+        db::set(s.d.nudges, job, data::N_ERR, problem)
+        return false
+    end
+    let proj: int = db::get_int(s.d.nudges, job, data::N_PROJ)
+    let goal: string = db::get(s.d.nudges, job, data::N_GOAL)
+    let idx: int = db::get_int(s.d.nudges, job, data::N_IDX)
+    let total: int = db::get_int(s.d.nudges, job, data::N_TOTAL)
+    let sys: string = "Pracujesz nad wieloetapowym celem użytkownika w aplikacji LegendaryOS AI. Odpowiadaj po polsku, konkretnie i bez wstępów."
+    let mut ms: [engine::Msg] = [engine::msg("system", sys)]
+    if idx == 0 is
+        ms = array_push(ms, engine::msg("user", "CEL: " + goal + "\n\nRozpisz cel na plan od 2 do 6 kroków. Zwróć WYŁĄCZNIE tablicę JSON napisów, np. [\"krok 1\", \"krok 2\"]."))
+    else is
+        let steps: [string] = plan_steps(s, job)
+        let last: bool = idx >= total
+        let cur: string = if idx - 1 < array_len(steps) then steps[idx - 1] else "Podsumowanie"
+        let mut body: string = "CEL: " + goal + "\n\nDOTYCHCZASOWE WYNIKI:\n" + nudge_results(s, job) + "\n"
+        if last is
+            body = body + "To ostatni krok (" + to_string(idx) + " z " + to_string(total) + "): " + cur + "\nWykonaj go i dodaj krótkie podsumowanie całości z rekomendowanym następnym działaniem."
+        else is
+            body = body + "Wykonaj krok " + to_string(idx) + " z " + to_string(total) + ": " + cur
+        end
+        ms = array_push(ms, engine::msg("user", body))
+    end
+    db::set(s.d.nudges, job, data::N_STATE, "running")
+    ask(app, s, "nudge", c, ms, proj, goal, job)
+    return true
+end
+
+pub fn add_nudge(s: state::St, name: string, goal: string, proj: int, interval: int) -> int is
+    if string_trim(goal) == "" is return -1 end
+    let nm: string = if string_trim(name) == "" then util::cut_plain(string_trim(goal), 40) else string_trim(name)
+    let id: int = db::insert(s.d.nudges, [nm, string_trim(goal), to_string(proj), to_string(util::clamp_i(interval, 1, 1440)), "running", to_string(util::epoch()), "0", "0", "[]", ""])
+    data::audit(s.d, "szturchnięcie+", nm, "")
+    return id
+end
+
+fn nudge_done(s: state::St, job: int, r: engine::Reply, idx_before: int) is
+    if !r.ok is
+        db::set_many(s.d.nudges, job, [data::N_STATE, data::N_ERR], ["paused", r.err])
+        state::warn(s, "Szturchnięcie wstrzymane: " + r.err)
+        return
+    end
+    let interval: int = db::get_int(s.d.nudges, job, data::N_INTERVAL)
+    let next_at: string = to_string(util::epoch() + interval * 60)
+    if idx_before == 0 is
+        let arr: string = jx::extract(r.text)
+        let steps: [string] = jx::string_array(arr)
+        if array_len(steps) == 0 is
+            db::set_many(s.d.nudges, job, [data::N_STATE, data::N_ERR], ["paused", "Model nie zwrócił planu w formacie JSON."])
+            state::warn(s, "Model nie zwrócił planu - spróbuj ponownie lub zmień model.")
+            return
+        end
+        let n: int = if array_len(steps) > 6 then 6 else array_len(steps)
+        db::insert(s.d.steps, [to_string(job), "0", "Plan:\n" + util::join(steps, "\n")])
+        db::set_many(s.d.nudges, job, [data::N_KIND, data::N_TOTAL, data::N_IDX, data::N_NEXTAT, data::N_STATE, data::N_ERR], [jx::arr(quote_all(steps, n)), to_string(n), "1", next_at, "running", ""])
+        return
+    end
+    let total: int = db::get_int(s.d.nudges, job, data::N_TOTAL)
+    db::insert(s.d.steps, [to_string(job), to_string(idx_before), r.text])
+    if idx_before >= total is
+        db::set_many(s.d.nudges, job, [data::N_STATE, data::N_IDX], ["done", to_string(idx_before + 1)])
+        notify("Szturchnięcie zakończone", db::get(s.d.nudges, job, data::N_NAME), true)
+        state::say(s, "Szturchnięcie zakończone: " + db::get(s.d.nudges, job, data::N_NAME))
+    else is
+        db::set_many(s.d.nudges, job, [data::N_IDX, data::N_NEXTAT, data::N_STATE, data::N_ERR], [to_string(idx_before + 1), next_at, "running", ""])
+    end
+end
+
+fn quote_all(a: [string], n: int) -> [string] is
+    let mut out: [string] = []
+    let mut i: int = 0
+    while i < n is
+        out = array_push(out, jx::q(a[i]))
+        i += 1
+    end
+    return out
+end
+
+;; ── Lista modeli ─────────────────────────────────────────────────────────────
+
+pub fn load_models(app: App, s: state::St) is
+    let eng: string = state::cur_engine(s)
+    let c: engine::Conn = state::conn_of(s, eng)
+    let problem: string = ready_problem(s, c, false)
+    if problem != "" is
+        state::warn(s, problem)
+        return
+    end
+    if has_kind(s, "models") is return end
+    if engine::spec_of(eng).kind == "codex" is
+        s.models = ["(domyślny)"]
+        s.models_engine = eng
+        s.models_note = "Codex używa modelu z własnej konfiguracji; możesz wpisać inny w Połączenia."
+        s.dirty = true
+        return
+    end
+    ask(app, s, "models", c, [], s.proj, "", 0)
+    s.models_note = "Pobieram listę modeli…"
+end
+
+;; ── Wynik zapytania ──────────────────────────────────────────────────────────
+
+pub fn on_net(app: App, s: state::St, id: string, out: string, err: string, code: int) is
+    let parts: [string] = string_split(id, "|")
+    if array_len(parts) < 3 is return end
+    let seq: int = str_to_int(parts[2])
+    let at: int = find_pending(s, seq)
+    if at < 0 is return end
+    let p: state::Pending = s.pend[at]
+    engine::rm_files(p.files)
+    drop_pending(s, seq)
+    s.dirty = true
+    if p.kind == "models" is
+        let m: engine::Models = engine::parse_models(p.conn, out, err, code)
+        if m.ok is
+            s.models = m.names
+            s.models_engine = p.conn.engine
+            s.models_note = to_string(array_len(m.names)) + " modeli z " + p.conn.engine
+            if state::cur_model(s) == "" && array_len(m.names) > 0 is
+                data::set_cfg(s.d, "model." + p.conn.engine, m.names[0])
+            end
+        else is
+            s.models_note = m.err
+            state::warn(s, m.err)
+        end
+        return
+    end
+    let r: engine::Reply = engine::parse_chat(p.conn, out, err, code)
+    if p.kind == "chat" is
+        finish_chat(app, s, p, r)
+    else if p.kind == "learn" is
+        if r.ok is
+            let n: int = agent::apply_learned(s.d, r.text, p.proj, "model:" + p.conn.engine + "/" + p.conn.model)
+            if n > 0 is state::say(s, "Nauczyłem się " + to_string(n) + " nowych rzeczy (zobacz Pamięć).") end
+        end
+    else if p.kind == "task" is
+        if r.ok is
+            data::set_task_state(s.d, p.ref_id, "done", r.text)
+            notify("Zadanie wykonane", db::get(s.d.tasks, p.ref_id, data::T_TITLE), false)
+            state::say(s, "Zadanie wykonane: " + db::get(s.d.tasks, p.ref_id, data::T_TITLE))
+        else is
+            data::set_task_state(s.d, p.ref_id, "failed", "Błąd: " + r.err)
+            state::warn(s, "Zadanie nieudane: " + r.err)
+        end
+    else if p.kind == "nudge" is
+        nudge_done(s, p.ref_id, r, db::get_int(s.d.nudges, p.ref_id, data::N_IDX))
+    end
+end
+
+;; ── Zegar: zadania z terminem, szturchnięcia ────────────────────────
+
+pub fn tick(app: App, s: state::St) is
+    let now: int = util::epoch()
+    if now - s.last_check < 10 is return end
+    s.last_check = now
+    if busy_chat(s) is return end
+    ;; zadania z terminem
+    let mut t: int = 0
+    while t < array_len(s.d.tasks.rows) is
+        let r: db::Row = s.d.tasks.rows[t]
+        if r.f[data::T_STATE] == "pending" && r.f[data::T_AUTO] == "1" && str_to_int(r.f[data::T_DUE]) <= now is
+            if run_task(app, s, r.id) is return end
+        end
+        t += 1
+    end
+    ;; szturchnięcia
+    if has_kind(s, "nudge") is return end
+    let mut n: int = 0
+    while n < array_len(s.d.nudges.rows) is
+        let r: db::Row = s.d.nudges.rows[n]
+        if r.f[data::N_STATE] == "running" && str_to_int(r.f[data::N_NEXTAT]) <= now is
+            if nudge_step(app, s, r.id) is return end
+        end
+        n += 1
+    end
+end

@@ -1,0 +1,443 @@
+mod util
+mod jx
+mod db
+
+;; ── Silniki AI ───────────────────────────────────────────────────────────────
+;; LegendaryOS AI rozmawia z modelami WYŁĄCZNIE przez oficjalne interfejsy API (a nie przez stronę WWW):
+;;   Ollama, LM Studio, Serwer własny (zgodne z OpenAI /v1), OpenAI API, OpenRouter, Anthropic, Gemini.
+;; Ten moduł tylko buduje zapytania i czyta odpowiedzi; sam ruch sieciowy wykonuje `curl` uruchamiany jako zadanie tła
+;; biblioteki gui (main.h#), dzięki czemu okno nie zamarza w czasie oczekiwania na model.
+;; Klucze API nigdy nie trafiają do argumentów procesu (widocznych w `ps`): idą w pliku nagłówków 0600 (`curl -H @plik`).
+
+pub struct Spec is
+    pub name: string       ;; nazwa w interfejsie
+    pub kind: string       ;; openai | anthropic | gemini
+    pub base: string       ;; domyślny adres bazowy
+    pub needs_key: bool
+    pub local: bool        ;; lokalny: curl z --noproxy
+    pub editable: bool     ;; adres można zmienić
+end
+
+pub fn specs() -> [Spec] is
+    return [
+        Spec { name: "Ollama", kind: "openai", base: "http://127.0.0.1:11434/v1", needs_key: false, local: true, editable: true },
+        Spec { name: "LM Studio", kind: "openai", base: "http://127.0.0.1:1234/v1", needs_key: false, local: true, editable: true },
+        Spec { name: "OpenAI API", kind: "openai", base: "https://api.openai.com/v1", needs_key: true, local: false, editable: false },
+        Spec { name: "OpenRouter", kind: "openai", base: "https://openrouter.ai/api/v1", needs_key: true, local: false, editable: false },
+        Spec { name: "Anthropic", kind: "anthropic", base: "https://api.anthropic.com/v1", needs_key: true, local: false, editable: false },
+        Spec { name: "Gemini", kind: "gemini", base: "https://generativelanguage.googleapis.com/v1beta", needs_key: true, local: false, editable: false },
+        Spec { name: "Serwer własny", kind: "openai", base: "http://127.0.0.1:8000/v1", needs_key: false, local: true, editable: true },
+        Spec { name: "Codex (konto ChatGPT)", kind: "codex", base: "", needs_key: false, local: true, editable: false }
+    ]
+end
+
+pub fn names() -> [string] is
+    let sp: [Spec] = specs()
+    let mut out: [string] = []
+    let mut i: int = 0
+    while i < array_len(sp) is
+        out = array_push(out, sp[i].name)
+        i += 1
+    end
+    return out
+end
+
+pub fn spec_of(name: string) -> Spec is
+    let sp: [Spec] = specs()
+    let mut i: int = 0
+    while i < array_len(sp) is
+        if sp[i].name == name is return sp[i] end
+        i += 1
+    end
+    return sp[0]
+end
+
+;; Wiadomość rozmowy wysyłana do modelu.
+pub struct Msg is
+    pub role: string       ;; system | user | assistant
+    pub content: string
+end
+
+pub fn msg(role: string, content: string) -> Msg is
+    return Msg { role: role, content: content }
+end
+
+;; Konfiguracja jednego wywołania.
+pub struct Conn is
+    pub engine: string
+    pub base: string
+    pub key: string
+    pub model: string
+    pub temperature: string   ;; np. "0.7"
+    pub max_tokens: int
+end
+
+pub struct Req is
+    pub prog: string          ;; program do uruchomienia ("curl", a dla Codex "sh")
+    pub args: [string]        ;; jego argumenty
+    pub files: [string]       ;; pliki tymczasowe do usunięcia po zakończeniu
+end
+
+pub struct Reply is
+    pub ok: bool
+    pub text: string
+    pub err: string
+    pub status: int
+end
+
+fn trim_slash(s: string) -> string is
+    let mut t: string = string_trim(s)
+    while string_ends_with(t, "/") is t = string_slice(t, 0, string_len(t) - 1) end
+    return t
+end
+
+pub fn base_of(c: Conn) -> string is
+    let sp: Spec = spec_of(c.engine)
+    let b: string = trim_slash(c.base)
+    if b == "" || !sp.editable is return sp.base end
+    return b
+end
+
+;; Czy adres wskazuje na maszynę z sieci prywatnej / pętli zwrotnej? (do ostrzeżenia o HTTP bez szyfrowania)
+pub fn private_host(url: string) -> bool is
+    let mut rest: string = url
+    let p: int = string_find(rest, "://")
+    if p >= 0 is rest = string_slice(rest, p + 3, string_len(rest)) end
+    let mut stop: int = string_len(rest)
+    let mut i: int = 0
+    while i < string_len(rest) is
+        let c: string = string_at(rest, i)
+        if c == "/" || c == ":" || c == "?" is
+            stop = i
+            i = string_len(rest)
+        end
+        i += 1
+    end
+    let h: string = string_lower(string_slice(rest, 0, stop))
+    if h == "localhost" || h == "::1" || string_starts_with(h, "127.") is return true end
+    if string_starts_with(h, "10.") || string_starts_with(h, "192.168.") is return true end
+    if string_starts_with(h, "172.") is
+        let parts: [string] = string_split(h, ".")
+        if array_len(parts) >= 2 is
+            let sec: int = str_to_int(parts[1])
+            if sec >= 16 && sec <= 31 is return true end
+        end
+    end
+    if string_ends_with(h, ".local") || string_ends_with(h, ".lan") is return true end
+    return false
+end
+
+;; Zwraca "" albo opis problemu z adresem.
+pub fn check_base(url: string) -> string is
+    let u: string = string_trim(url)
+    if !(string_starts_with(u, "http://") || string_starts_with(u, "https://")) is
+        return "Adres musi zaczynać się od http:// lub https://"
+    end
+    if string_find(u, " ") >= 0 || string_find(u, "@") >= 0 is
+        return "Adres nie może zawierać spacji ani danych logowania (user:hasło@)."
+    end
+    return ""
+end
+
+fn tmp_dir() -> string is
+    let d: string = db::data_dir() + "/tmp"
+    util::run("mkdir -p " + util::sq(d) + " && chmod 700 " + util::sq(d))
+    return d
+end
+
+pub fn cleanup_tmp() is
+    util::run("rm -rf " + util::sq(db::data_dir() + "/tmp") + " 2>/dev/null")
+end
+
+pub fn rm_files(files: [string]) is
+    let mut i: int = 0
+    while i < array_len(files) is
+        if string_find(files[i], "/tmp/") >= 0 is util::run("rm -f " + util::sq(files[i])) end
+        i += 1
+    end
+end
+
+;; Nagłówki zależne od dostawcy (w pliku, bo zawierają klucz).
+fn headers_of(c: Conn, sp: Spec) -> string is
+    let mut h: string = "Content-Type: application/json\nAccept: application/json\n"
+    if sp.kind == "anthropic" is
+        h = h + "x-api-key: " + c.key + "\nanthropic-version: 2023-06-01\n"
+    else if sp.kind == "gemini" is
+        h = h + "x-goog-api-key: " + c.key + "\n"
+    else if c.key != "" is
+        h = h + "Authorization: Bearer " + c.key + "\n"
+    end
+    if c.engine == "OpenRouter" is
+        h = h + "X-Title: LegendaryOS AI\n"
+    end
+    return h
+end
+
+fn curl_base(c: Conn, sp: Spec, seq: int, timeout: int, method: string, url: string, body: string) -> Req is
+    let dir: string = tmp_dir()
+    let hdr: string = dir + "/h" + to_string(seq) + ".txt"
+    file_write(hdr, headers_of(c, sp))
+    util::run("chmod 600 " + util::sq(hdr))
+    let mut files: [string] = [hdr]
+    let mut a: [string] = ["-sS", "--max-time", to_string(timeout), "-w", "\n%" + "\{" + "http_code" + "}", "-X", method, "-H", "@" + hdr]
+    if sp.local && private_host(url) is
+        a = array_push(a, "--noproxy")
+        a = array_push(a, "*")
+    end
+    if body != "" is
+        let bf: string = dir + "/b" + to_string(seq) + ".json"
+        file_write(bf, body)
+        util::run("chmod 600 " + util::sq(bf))
+        files = array_push(files, bf)
+        a = array_push(a, "--data-binary")
+        a = array_push(a, "@" + bf)
+    end
+    a = array_push(a, url)
+    return Req { prog: "curl", args: a, files: files }
+end
+
+fn msgs_openai(ms: [Msg]) -> string is
+    let mut parts: [string] = []
+    let mut i: int = 0
+    while i < array_len(ms) is
+        parts = array_push(parts, jx::obj([jx::kv("role", ms[i].role), jx::kv("content", ms[i].content)]))
+        i += 1
+    end
+    return jx::arr(parts)
+end
+
+;; Rozmowa jako jeden tekst dla Codex CLI (nie ma on trybu wiadomości).
+fn transcript(ms: [Msg]) -> string is
+    let mut out: string = ""
+    let mut i: int = 0
+    while i < array_len(ms) is
+        if ms[i].role == "system" is
+            out = out + ms[i].content + "\n\n"
+        else if ms[i].role == "assistant" is
+            out = out + "Asystent: " + ms[i].content + "\n\n"
+        else is
+            out = out + "Użytkownik: " + ms[i].content + "\n\n"
+        end
+        i += 1
+    end
+    return out + "Odpowiedz na ostatnią wiadomość użytkownika. Tylko tekst, bez uruchamiania poleceń i bez zmieniania plików."
+end
+
+;; Oficjalny Codex CLI zalogowany kontem ChatGPT (`codex login`): `codex exec` w trybie tylko-do-odczytu.
+;; Tekst rozmowy idzie ze standardowego wejścia z pliku 0600, więc nie ma go w argumentach procesu.
+fn codex_request(c: Conn, ms: [Msg], seq: int) -> Req is
+    let dir: string = tmp_dir()
+    let pf: string = dir + "/c" + to_string(seq) + ".txt"
+    let of: string = dir + "/o" + to_string(seq) + ".txt"
+    file_write(pf, transcript(ms))
+    util::run("chmod 600 " + util::sq(pf))
+    let script: string = "d=$(mktemp -d); cd \"$d\" || exit 1; if [ -n \"$2\" ]; then codex exec --skip-git-repo-check --sandbox read-only -m \"$2\" -o \"$3\" - < \"$1\" >/dev/null 2>\"$3.err\"; else codex exec --skip-git-repo-check --sandbox read-only -o \"$3\" - < \"$1\" >/dev/null 2>\"$3.err\"; fi; rc=$?; cd /; rmdir \"$d\" 2>/dev/null; if [ $rc -ne 0 ]; then tail -c 1500 \"$3.err\" >&2; exit $rc; fi; cat \"$3\""
+    let model: string = if c.model == "(domyślny)" then "" else c.model
+    return Req { prog: "sh", args: ["-c", script, "sh", pf, model, of], files: [pf, of, of + ".err"] }
+end
+
+;; Zapytanie o odpowiedź modelu.
+pub fn chat_request(c: Conn, ms: [Msg], seq: int) -> Req is
+    let sp: Spec = spec_of(c.engine)
+    if sp.kind == "codex" is return codex_request(c, ms, seq) end
+    let base: string = base_of(c)
+    let temp: string = if c.temperature == "" then "0.7" else c.temperature
+    if sp.kind == "anthropic" is
+        let mut system: string = ""
+        let mut parts: [string] = []
+        let mut i: int = 0
+        while i < array_len(ms) is
+            if ms[i].role == "system" is
+                system = system + (if system == "" then "" else "\n\n") + ms[i].content
+            else is
+                let role: string = if ms[i].role == "assistant" then "assistant" else "user"
+                parts = array_push(parts, jx::obj([jx::kv("role", role), jx::kv("content", ms[i].content)]))
+            end
+            i += 1
+        end
+        let mut fields: [string] = [jx::kv("model", c.model), jx::kv_int("max_tokens", if c.max_tokens > 0 then c.max_tokens else 4096), jx::kv_raw("messages", jx::arr(parts))]
+        if system != "" is fields = array_push(fields, jx::kv("system", system)) end
+        return curl_base(c, sp, seq, 300, "POST", base + "/messages", jx::obj(fields))
+    end
+    if sp.kind == "gemini" is
+        let mut system: string = ""
+        let mut parts: [string] = []
+        let mut i: int = 0
+        while i < array_len(ms) is
+            if ms[i].role == "system" is
+                system = system + (if system == "" then "" else "\n\n") + ms[i].content
+            else is
+                let role: string = if ms[i].role == "assistant" then "model" else "user"
+                parts = array_push(parts, jx::obj([jx::kv("role", role), jx::kv_raw("parts", jx::arr([jx::obj([jx::kv("text", ms[i].content)])]))]))
+            end
+            i += 1
+        end
+        let mut fields: [string] = [jx::kv_raw("contents", jx::arr(parts))]
+        if system != "" is
+            fields = array_push(fields, jx::kv_raw("systemInstruction", jx::obj([jx::kv_raw("parts", jx::arr([jx::obj([jx::kv("text", system)])]))])))
+        end
+        return curl_base(c, sp, seq, 300, "POST", base + "/models/" + c.model + ":generateContent", jx::obj(fields))
+    end
+    let mut fields: [string] = [jx::kv("model", c.model), jx::kv_raw("messages", msgs_openai(ms)), jx::kv_bool("stream", false), jx::kv_raw("temperature", temp)]
+    if c.max_tokens > 0 is fields = array_push(fields, jx::kv_int("max_tokens", c.max_tokens)) end
+    return curl_base(c, sp, seq, 300, "POST", base + "/chat/completions", jx::obj(fields))
+end
+
+;; Zapytanie o listę modeli.
+pub fn models_request(c: Conn, seq: int) -> Req is
+    let sp: Spec = spec_of(c.engine)
+    let base: string = base_of(c)
+    if sp.kind == "gemini" is
+        return curl_base(c, sp, seq, 30, "GET", base + "/models?pageSize=200", "")
+    end
+    if sp.kind == "anthropic" is
+        return curl_base(c, sp, seq, 30, "GET", base + "/models?limit=100", "")
+    end
+    return curl_base(c, sp, seq, 30, "GET", base + "/models", "")
+end
+
+;; ── Odpowiedzi ───────────────────────────────────────────────────────────────
+
+;; Wyjście curl: treść + "\n" + kod HTTP. Zwraca (treść, kod).
+fn split_status(out: string) -> Reply is
+    let n: int = string_len(out)
+    if n >= 4 && string_at(out, n - 4) == "\n" is
+        return Reply { ok: true, text: string_slice(out, 0, n - 4), err: "", status: str_to_int(string_slice(out, n - 3, n)) }
+    end
+    return Reply { ok: true, text: out, err: "", status: 0 }
+end
+
+fn api_error(body: string) -> string is
+    let m: string = jx::path(body, "error.message")
+    if m != "" is return m end
+    let e: string = jx::path(body, "error")
+    if e != "" && !string_starts_with(e, "{") is return e end
+    let d: string = jx::path(body, "detail")
+    if d != "" is return d end
+    return ""
+end
+
+fn net_fail(err: string, exit_code: int, status: int) -> string is
+    if exit_code == 7 is return "Nie można połączyć się z serwerem (czy działa i czy adres jest poprawny?)." end
+    if exit_code == 28 is return "Przekroczono czas oczekiwania na odpowiedź." end
+    if exit_code == 6 is return "Nie można rozwiązać nazwy hosta - sprawdź sieć i adres." end
+    if exit_code == 60 || exit_code == 35 is return "Błąd certyfikatu / TLS: " + string_trim(err) end
+    if exit_code != 0 is return "Błąd połączenia (curl " + to_string(exit_code) + "): " + string_trim(err) end
+    return "Błąd HTTP " + to_string(status)
+end
+
+fn http_hint(status: int) -> string is
+    if status == 401 || status == 403 is return " - sprawdź klucz API i uprawnienia." end
+    if status == 404 is return " - sprawdź adres serwera i nazwę modelu." end
+    if status == 429 is return " - przekroczony limit zapytań lub brak środków." end
+    if status >= 500 is return " - usługa po stronie dostawcy ma problem." end
+    return ""
+end
+
+;; Odpowiedź czatu -> tekst modelu.
+pub fn parse_chat(c: Conn, out: string, net_err: string, exit_code: int) -> Reply is
+    if spec_of(c.engine).kind == "codex" is
+        if exit_code != 0 is
+            let e: string = string_trim(net_err)
+            if exit_code == 127 || string_contains(e, "not found") is
+                return Reply { ok: false, text: "", err: "Nie znaleziono polecenia `codex`. Zainstaluj Codex CLI (npm i -g @openai/codex) i zaloguj się w Połączenia.", status: 0 }
+            end
+            if string_contains(string_lower(e), "login") || string_contains(string_lower(e), "auth") || string_contains(e, "401") is
+                return Reply { ok: false, text: "", err: "Codex nie jest zalogowany - kliknij „Zaloguj przez ChatGPT” w Połączenia. " + util::cut(e, 300), status: 0 }
+            end
+            return Reply { ok: false, text: "", err: "Codex zakończył się błędem (" + to_string(exit_code) + "): " + util::cut(e, 600), status: 0 }
+        end
+        if string_trim(out) == "" is return Reply { ok: false, text: "", err: "Codex nie zwrócił tekstu.", status: 0 } end
+        return Reply { ok: true, text: string_trim(out), err: "", status: 200 }
+    end
+    if exit_code != 0 is
+        return Reply { ok: false, text: "", err: net_fail(net_err, exit_code, 0), status: 0 }
+    end
+    let r: Reply = split_status(out)
+    let body: string = r.text
+    let sp: Spec = spec_of(c.engine)
+    let mut text: string = ""
+    if sp.kind == "anthropic" is
+        let blocks: [string] = jx::items(jx::path(body, "content"))
+        let mut i: int = 0
+        while i < array_len(blocks) is
+            let t: string = jx::path(blocks[i], "text")
+            if t != "" is text = text + t end
+            i += 1
+        end
+    else if sp.kind == "gemini" is
+        let parts: [string] = jx::items(jx::path(body, "candidates.0.content.parts"))
+        let mut i: int = 0
+        while i < array_len(parts) is
+            let t: string = jx::path(parts[i], "text")
+            if t != "" is text = text + t end
+            i += 1
+        end
+    else is
+        text = jx::path(body, "choices.0.message.content")
+    end
+    if text != "" is
+        return Reply { ok: true, text: text, err: "", status: r.status }
+    end
+    let e: string = api_error(body)
+    if e != "" is
+        return Reply { ok: false, text: "", err: e + http_hint(r.status), status: r.status }
+    end
+    if r.status >= 400 is
+        return Reply { ok: false, text: "", err: "Błąd HTTP " + to_string(r.status) + http_hint(r.status), status: r.status }
+    end
+    return Reply { ok: false, text: "", err: "Model nie zwrócił tekstu (pusta odpowiedź).", status: r.status }
+end
+
+pub struct Models is
+    pub ok: bool
+    pub names: [string]
+    pub err: string
+end
+
+fn sort_strings(a: [string]) -> [string] is
+    let mut out: [string] = a
+    let n: int = array_len(out)
+    let mut i: int = 1
+    while i < n is
+        let key: string = out[i]
+        let mut j: int = i - 1
+        while j >= 0 && out[j] > key is
+            out[j + 1] = out[j]
+            j -= 1
+        end
+        out[j + 1] = key
+        i += 1
+    end
+    return out
+end
+
+pub fn parse_models(c: Conn, out: string, net_err: string, exit_code: int) -> Models is
+    if exit_code != 0 is
+        return Models { ok: false, names: [], err: net_fail(net_err, exit_code, 0) }
+    end
+    let r: Reply = split_status(out)
+    let sp: Spec = spec_of(c.engine)
+    let list: [string] = jx::items(jx::path(r.text, if sp.kind == "gemini" then "models" else "data"))
+    let mut names: [string] = []
+    let mut i: int = 0
+    while i < array_len(list) is
+        if sp.kind == "gemini" is
+            let methods: string = jx::path(list[i], "supportedGenerationMethods")
+            let n: string = jx::path(list[i], "name")
+            if string_contains(methods, "generateContent") && n != "" is
+                names = array_push(names, if string_starts_with(n, "models/") then string_slice(n, 7, string_len(n)) else n)
+            end
+        else is
+            let id: string = jx::path(list[i], "id")
+            if id != "" is names = array_push(names, id) end
+        end
+        i += 1
+    end
+    if array_len(names) == 0 is
+        let e: string = api_error(r.text)
+        let msg: string = if e != "" then e + http_hint(r.status) else if r.status >= 400 then "Błąd HTTP " + to_string(r.status) + http_hint(r.status) else "Serwer nie zwrócił żadnych modeli."
+        return Models { ok: false, names: [], err: msg }
+    end
+    return Models { ok: true, names: sort_strings(names), err: "" }
+end

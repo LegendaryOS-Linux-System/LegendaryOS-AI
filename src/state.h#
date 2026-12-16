@@ -1,0 +1,252 @@
+mod util
+mod db
+mod engine
+mod agent
+mod data
+
+;; ── Stan aplikacji ───────────────────────────────────────────────────────────
+;; Jedna struktura `St` trzyma wszystko, co interfejs musi pamiętać między klatkami: wybrany ekran, projekt,
+;; szkice pól formularzy, stan trwającego zapytania do modelu i propozycje działań czekające na zatwierdzenie.
+;; Dane trwałe są w `d` (patrz data.h#).
+
+pub struct Pending is
+    pub kind: string        ;; chat | learn | models | task | nudge | probe
+    pub seq: int
+    pub files: [string]
+    pub proj: int
+    pub user_text: string
+    pub conn: engine::Conn
+    pub ref_id: int         ;; id zadania / szturchnięcia, którego dotyczy zapytanie
+    pub started: int        ;; time_ms w chwili wysłania
+end
+
+pub struct St is
+    pub d: data::Data
+    pub version: string
+    pub dark: bool
+    pub screen: string
+    pub tab: int
+    pub proj: int
+    pub draft: string
+    pub busy: bool
+    pub pend: [Pending]
+    pub seq: int
+    pub toast: string
+    pub toast_until: int
+    pub toast_bad: bool
+    pub confirm: string
+    pub actions: [agent::Action]
+    pub action_proj: int
+    pub models: [string]
+    pub models_engine: string
+    pub models_note: string
+    pub keys_eng: [string]
+    pub keys_val: [string]
+    pub form_k: [string]
+    pub form_v: [string]
+    pub chat_limit: int
+    pub scroll_end: bool
+    pub last_packet: string
+    pub edit_mem: int
+    pub edit_proj: bool
+    pub sel_doc: int
+    pub sel_task: int
+    pub sel_nudge: int
+    pub sel_entry: int
+    pub mem_filter: string
+    pub mem_more: int
+    pub codex_note: string
+    pub g_access: string       ;; token dostępu Google (tylko w pamięci)
+    pub g_exp: int             ;; kiedy wygasa (epoch)
+    pub g_email: string
+    pub g_verifier: string     ;; PKCE
+    pub g_op: string           ;; operacja czekająca na odświeżenie tokenu
+    pub g_note: string
+    pub g_busy: bool
+    pub g_tmp: [string]        ;; pliki tymczasowe do usunięcia
+    pub g_ids: [string]        ;; lista plików Dysku
+    pub g_names: [string]
+    pub g_mimes: [string]
+    pub g_mail: [string]       ;; skrót każdego listu
+    pub g_mail_text: string    ;; całość jako tekst do dokumentu RAG
+    pub rem_fired: [int]
+    pub last_check: int
+    pub status: string
+    pub dirty: bool
+end
+
+pub fn st_new(version: string) -> St is
+    let d: data::Data = data::open_all()
+    return St {
+        d: d, version: version, dark: true, screen: "chat", tab: 0, proj: data::default_project(d), draft: "",
+        busy: false, pend: [], seq: 1, toast: "", toast_until: 0, toast_bad: false, confirm: "",
+        actions: [], action_proj: 0, models: [], models_engine: "", models_note: "",
+        keys_eng: [], keys_val: [], form_k: [], form_v: [], chat_limit: 40, scroll_end: true,
+        last_packet: "", edit_mem: 0, edit_proj: false, sel_doc: 0, sel_task: 0, sel_nudge: 0, sel_entry: 0,
+        mem_filter: "", mem_more: 0, codex_note: "", g_access: "", g_exp: 0, g_email: "", g_verifier: "", g_op: "", g_note: "", g_busy: false, g_tmp: [], g_ids: [], g_names: [], g_mimes: [], g_mail: [], g_mail_text: "", rem_fired: [], last_check: 0, status: "", dirty: true
+    }
+end
+
+;; ── Komunikaty ───────────────────────────────────────────────────────────────
+
+pub fn say(s: St, text: string) is
+    s.toast = text
+    s.toast_bad = false
+    s.toast_until = time_ms() + 5000
+    s.dirty = true
+end
+
+pub fn warn(s: St, text: string) is
+    s.toast = text
+    s.toast_bad = true
+    s.toast_until = time_ms() + 9000
+    s.dirty = true
+end
+
+;; ── Formularze (szkice pól) ──────────────────────────────────────────────────
+
+pub fn form_get(s: St, key: string) -> string is
+    let mut i: int = 0
+    while i < array_len(s.form_k) is
+        if s.form_k[i] == key is return s.form_v[i] end
+        i += 1
+    end
+    return ""
+end
+
+pub fn form_set(s: St, key: string, val: string) is
+    let mut i: int = 0
+    while i < array_len(s.form_k) is
+        if s.form_k[i] == key is
+            s.form_v[i] = val
+            return
+        end
+        i += 1
+    end
+    s.form_k = array_push(s.form_k, key)
+    s.form_v = array_push(s.form_v, val)
+end
+
+pub fn form_clear(s: St, keys: [string]) is
+    let mut i: int = 0
+    while i < array_len(keys) is
+        form_set(s, keys[i], "")
+        i += 1
+    end
+    s.dirty = true
+end
+
+;; ── Klucze API ───────────────────────────────────────────────────────────────
+;; Klucze są domyślnie tylko w pamięci procesu. Jeśli użytkownik włączy "Zapamiętaj klucze", trafiają do pliku
+;; keys.tsv (tryb 0600) w katalogu danych.
+
+pub fn key_get(s: St, eng: string) -> string is
+    let mut i: int = 0
+    while i < array_len(s.keys_eng) is
+        if s.keys_eng[i] == eng is return s.keys_val[i] end
+        i += 1
+    end
+    return ""
+end
+
+pub fn key_set(s: St, eng: string, key: string) is
+    let mut i: int = 0
+    let mut found: bool = false
+    while i < array_len(s.keys_eng) is
+        if s.keys_eng[i] == eng is
+            s.keys_val[i] = key
+            found = true
+        end
+        i += 1
+    end
+    if !found is
+        s.keys_eng = array_push(s.keys_eng, eng)
+        s.keys_val = array_push(s.keys_val, key)
+    end
+    if data::cfg_on(s.d, "keys.save", false) is keys_save(s) end
+end
+
+pub fn keys_save(s: St) is
+    let t: db::Table = db::open("keys")
+    db::clear(t)
+    let mut i: int = 0
+    while i < array_len(s.keys_eng) is
+        if s.keys_val[i] != "" is db::insert(t, [s.keys_eng[i], s.keys_val[i]]) end
+        i += 1
+    end
+end
+
+pub fn keys_load(s: St) is
+    if !data::cfg_on(s.d, "keys.save", false) is return end
+    let t: db::Table = db::open("keys")
+    let mut i: int = 0
+    while i < array_len(t.rows) is
+        s.keys_eng = array_push(s.keys_eng, t.rows[i].f[0])
+        s.keys_val = array_push(s.keys_val, t.rows[i].f[1])
+        i += 1
+    end
+end
+
+pub fn keys_forget(s: St) is
+    s.keys_eng = []
+    s.keys_val = []
+    util::run("rm -f " + util::sq(db::data_dir() + "/keys.tsv"))
+end
+
+;; ── Wybrany silnik ───────────────────────────────────────────────────────────
+
+pub fn cur_engine(s: St) -> string is
+    return data::cfg(s.d, "engine", "Ollama")
+end
+
+pub fn cur_model(s: St) -> string is
+    return data::cfg(s.d, "model." + cur_engine(s), "")
+end
+
+pub fn conn_of(s: St, eng: string) -> engine::Conn is
+    let sp: engine::Spec = engine::spec_of(eng)
+    return engine::Conn {
+        engine: eng,
+        base: data::cfg(s.d, "base." + eng, sp.base),
+        key: key_get(s, eng),
+        model: data::cfg(s.d, "model." + eng, ""),
+        temperature: data::cfg(s.d, "temperature", "0.7"),
+        max_tokens: data::cfg_int(s.d, "max_tokens", 0)
+    }
+end
+
+pub fn cur_conn(s: St) -> engine::Conn is
+    return conn_of(s, cur_engine(s))
+end
+
+pub fn next_seq(s: St) -> int is
+    s.seq += 1
+    return s.seq
+end
+
+;; Usuwa szkice formularza o danym prefiksie (po zapisie lub zmianie obiektu, żeby pola wczytały się na nowo).
+pub fn form_reset(s: St, prefix: string) is
+    let mut k: [string] = []
+    let mut v: [string] = []
+    let mut i: int = 0
+    while i < array_len(s.form_k) is
+        if !string_starts_with(s.form_k[i], prefix) is
+            k = array_push(k, s.form_k[i])
+            v = array_push(v, s.form_v[i])
+        end
+        i += 1
+    end
+    s.form_k = k
+    s.form_v = v
+    s.dirty = true
+end
+
+;; Ustawia szkic tylko wtedy, gdy jeszcze nie istnieje.
+pub fn form_seed(s: St, key: string, val: string) is
+    let mut i: int = 0
+    while i < array_len(s.form_k) is
+        if s.form_k[i] == key is return end
+        i += 1
+    end
+    form_set(s, key, val)
+end

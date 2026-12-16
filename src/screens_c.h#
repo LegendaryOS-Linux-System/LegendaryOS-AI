@@ -1,0 +1,82 @@
+use "hlib -> gui"
+mod util
+mod ui
+mod view
+mod state
+mod data
+mod google
+
+;; ── Ekran Google: logowanie OAuth, Dysk i Gmail (tylko odczyt) ───────────────
+
+fn card_box(inner: Element) -> Element is
+    let c: Element = container(inner)
+    Element_free(inner)
+    Element_set_class(c, "card")
+    ui::set_pad(c, 14.0)
+    ui::set_w_fill(c)
+    return c
+end
+
+fn labeled(label: string, e: Element) -> Element is
+    let k: List_Element = List_Element_new()
+    ui::add(k, ui::caption_el(label))
+    ui::set_w_fill(e)
+    ui::add(k, e)
+    let c: Element = ui::v_col(k, 3.0)
+    ui::set_w_fill(c)
+    return c
+end
+
+pub fn google(s: state::St) -> Element is
+    let k: List_Element = List_Element_new()
+    ui::add(k, view::head("Google", "Dysk i Gmail tylko do odczytu – wskazane pliki i listy możesz dodać jako dokumenty projektu (RAG)."))
+    if s.g_note != "" is ui::add(k, ui::note(s.g_note, ui::c_warn())) end
+
+    let c: List_Element = List_Element_new()
+    ui::add(c, ui::lbl_size("1. Dane OAuth", "", 15.0, true))
+    ui::add(c, ui::muted("W Google Cloud Console utwórz projekt, włącz Drive API i Gmail API, a w „Dane uwierzytelniające” dodaj identyfikator OAuth typu „Aplikacja na komputer”. Wklej poniżej Client ID i Client Secret."))
+    ui::add(c, labeled("Client ID", view::field(s, "g.id", if state::key_get(s, "google:id") != "" then "zapisany w tej sesji" else "xxxx.apps.googleusercontent.com")))
+    ui::add(c, labeled("Client Secret", view::field_secret(s, "g.secret", if state::key_get(s, "google:secret") != "" then "••••••••" else "wklej")))
+    ui::add(c, ui::btn("Zapisz dane OAuth", "g:save", "chip", "check"))
+    ui::add(k, card_box(ui::v_col(c, 8.0)))
+
+    let l: List_Element = List_Element_new()
+    ui::add(l, ui::lbl_size("2. Logowanie", "", 15.0, true))
+    if google::logged_in(s) is
+        ui::add(l, view::status_pill("zalogowano" + (if s.g_email == "" then "" else ": " + s.g_email), ui::c_ok()))
+        ui::add(l, ui::btn("Wyloguj i cofnij zgodę", "g:logout", "chip", "x"))
+    else is
+        ui::add(l, ui::btn("Zaloguj przez Google", "g:login", "primary", "globe"))
+        ui::add(l, labeled("Po zgodzie wklej tu cały adres z paska przeglądarki (127.0.0.1:8765/?code=…) albo sam kod", view::field(s, "g.paste", "http://127.0.0.1:8765/?code=…")))
+        ui::add(l, ui::btn("Zakończ logowanie", "g:finish", "chip", "check"))
+    end
+    ui::add(k, card_box(ui::v_col(l, 8.0)))
+
+    if google::logged_in(s) is
+        ui::add(k, view::tab_bar(["Dysk Google", "Gmail"], s.tab))
+        let d: List_Element = List_Element_new()
+        if s.tab == 1 is
+            ui::add(d, ui::btn(if s.g_busy then "Pobieram…" else "Pobierz 10 ostatnich listów", "g:mail", "primary", "refresh-cw"))
+            let mut i: int = 0
+            while i < array_len(s.g_mail) is
+                ui::add(d, ui::para(s.g_mail[i], 13.0))
+                i += 1
+            end
+            if array_len(s.g_mail) > 0 is
+                ui::add(d, ui::btn("Dodaj jako dokument projektu „" + data::project_name(s.d, s.proj) + "”", "g:mail_rag", "chip", "plus"))
+                ui::add(d, ui::caption_el("Treść listów trafi do modelu dopiero po zgodzie RAG w projekcie i włączeniu „Dokumenty (RAG)”."))
+            end
+        else is
+            ui::add(d, ui::btn(if s.g_busy then "Pobieram…" else "Odśwież listę plików", "g:drive", "primary", "refresh-cw"))
+            let mut i: int = 0
+            while i < array_len(s.g_names) is
+                let t: Element = ui::para(util::cut(s.g_names[i], 70) + "  ·  " + util::cut(s.g_mimes[i], 40), 13.0)
+                ui::add(d, view::line(t, ui::btn("Importuj do RAG", "g:import:" + to_string(i), "chip", "download")))
+                i += 1
+            end
+        end
+        ui::add(k, card_box(ui::v_col(d, 6.0)))
+    end
+    ui::add(k, ui::muted("Zakresy: drive.readonly i gmail.readonly. Aplikacja nic nie wysyła, nie usuwa i nie zmienia w Twoim koncie. Token odświeżania leży tylko w pamięci, chyba że włączysz „Zapamiętaj klucze”."))
+    return view::page("google", k)
+end

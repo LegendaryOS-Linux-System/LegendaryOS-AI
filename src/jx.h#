@@ -1,0 +1,376 @@
+mod util
+
+;; ── JSON dla LegendaryOS AI ──────────────────────────────────────────────────
+;; Mały czytnik/pisarz JSON-a oparty na tekście (obiekt = lista par klucz/surowa wartość, tablica = lista
+;; surowych elementów). Wystarcza do odpowiedzi modeli (OpenAI, Ollama, Gemini, Anthropic) i do kopii zapasowych.
+;; Różnica względem prostszych czytników: poprawnie dekoduje \uXXXX (także pary zastępcze) do UTF-8, więc
+;; polskie znaki i emoji z serwerów, które włączają `ensure_ascii`, nie zamieniają się w "?".
+;; UWAGA: w napisach H# nawias `{` trzeba pisać jako "\{" (inaczej to interpolacja).
+
+pub struct Pair is
+    pub key: string
+    pub val: string       ;; bez cudzysłowów, gdy była to wartość tekstowa; w innym wypadku surowy tekst
+    pub quoted: bool
+end
+
+pub struct Obj is
+    pub pairs: [Pair]
+end
+
+fn strip_outer(s: string, open: string, close: string) -> string is
+    let t: string = string_trim(s)
+    if string_len(t) >= 2 && string_starts_with(t, open) && string_ends_with(t, close) is
+        return string_trim(string_slice(t, 1, string_len(t) - 1))
+    end
+    return t
+end
+
+;; Cięcie po przecinkach na poziomie 0 (przecinki w napisach i nawiasach się nie liczą).
+fn split_top(text: string) -> [string] is
+    let n: int = string_len(text)
+    let mut parts: [string] = []
+    let mut depth: int = 0
+    let mut in_str: bool = false
+    let mut start: int = 0
+    let mut i: int = 0
+    while i < n is
+        let c: string = string_at(text, i)
+        if in_str is
+            if c == "\\" is
+                i += 1
+            else if c == "\"" is
+                in_str = false
+            end
+        else is
+            if c == "\"" is
+                in_str = true
+            else if c == "{" || c == "[" is
+                depth += 1
+            else if c == "}" || c == "]" is
+                depth -= 1
+            else if c == "," && depth == 0 is
+                parts = array_push(parts, string_trim(string_slice(text, start, i)))
+                start = i + 1
+            end
+        end
+        i += 1
+    end
+    let last: string = string_trim(string_slice(text, start, n))
+    if last != "" is parts = array_push(parts, last) end
+    return parts
+end
+
+;; `[ a, b ]` -> surowy tekst każdego elementu.
+pub fn items(json: string) -> [string] is
+    let inner: string = strip_outer(json, "[", "]")
+    if inner == "" is return [] end
+    return split_top(inner)
+end
+
+fn hex4(h: string) -> int is
+    let digits: string = "0123456789abcdef"
+    let lower: string = string_lower(h)
+    let mut v: int = 0
+    let mut i: int = 0
+    while i < 4 is
+        let d: int = string_find(digits, string_at(lower, i))
+        if d < 0 is return -1 end
+        v = v * 16 + d
+        i += 1
+    end
+    return v
+end
+
+;; Znak o danym punkcie kodowym jako UTF-8.
+fn code_str(code: int) -> string is
+    if code < 0 is return "?" end
+    return __builtin_char_code_to_str(code)
+end
+
+;; Usuwa cudzysłowy i cofa sekwencje ucieczki (jeden przebieg, więc `\\n` zostaje backslashem i literą n).
+pub fn unquote(s: string) -> string is
+    let t: string = string_trim(s)
+    if string_len(t) < 2 || !string_starts_with(t, "\"") || !string_ends_with(t, "\"") is return t end
+    let inner: string = string_slice(t, 1, string_len(t) - 1)
+    if string_find(inner, "\\") < 0 is return inner end
+    let n: int = string_len(inner)
+    let mut out: string = ""
+    let mut start: int = 0
+    let mut i: int = 0
+    while i < n is
+        if string_at(inner, i) == "\\" && i + 1 < n is
+            out = out + string_slice(inner, start, i)
+            let e: string = string_at(inner, i + 1)
+            if e == "n" is
+                out = out + "\n"
+            else if e == "t" is
+                out = out + "\t"
+            else if e == "r" is
+                out = out + ""
+            else if e == "b" || e == "f" is
+                out = out + ""
+            else if e == "u" && i + 5 < n + 0 is
+                let mut code: int = hex4(string_slice(inner, i + 2, i + 6))
+                i += 4
+                ;; para zastępcza: 😀
+                if code >= 55296 && code < 56320 && i + 7 < n && string_at(inner, i + 2) == "\\" && string_at(inner, i + 3) == "u" is
+                    let lo: int = hex4(string_slice(inner, i + 4, i + 8))
+                    if lo >= 56320 && lo < 57344 is
+                        code = 65536 + (code - 55296) * 1024 + (lo - 56320)
+                        i += 6
+                    end
+                end
+                out = out + code_str(code)
+            else is
+                out = out + e
+            end
+            i += 2
+            start = i
+        else is
+            i += 1
+        end
+    end
+    out = out + string_slice(inner, start, n)
+    return out
+end
+
+fn parse_pair(text: string) -> Pair is
+    let n: int = string_len(text)
+    let mut depth: int = 0
+    let mut in_str: bool = false
+    let mut colon: int = -1
+    let mut i: int = 0
+    while i < n && colon < 0 is
+        let c: string = string_at(text, i)
+        if in_str is
+            if c == "\\" is
+                i += 1
+            else if c == "\"" is
+                in_str = false
+            end
+        else is
+            if c == "\"" is
+                in_str = true
+            else if c == "{" || c == "[" is
+                depth += 1
+            else if c == "}" || c == "]" is
+                depth -= 1
+            else if c == ":" && depth == 0 is
+                colon = i
+            end
+        end
+        i += 1
+    end
+    if colon < 0 is return Pair { key: "", val: "", quoted: false } end
+    let key_raw: string = string_trim(string_slice(text, 0, colon))
+    let val_raw: string = string_trim(string_slice(text, colon + 1, n))
+    let quoted: bool = string_starts_with(val_raw, "\"")
+    let val: string = if quoted then unquote(val_raw) else val_raw
+    return Pair { key: unquote(key_raw), val: val, quoted: quoted }
+end
+
+pub fn parse_object(json: string) -> Obj is
+    let inner: string = strip_outer(json, "{", "}")
+    if inner == "" is return Obj { pairs: [] } end
+    let parts: [string] = split_top(inner)
+    let mut pairs: [Pair] = []
+    let mut i: int = 0
+    while i < array_len(parts) is
+        let p: Pair = parse_pair(parts[i])
+        if p.key != "" is pairs = array_push(pairs, p) end
+        i += 1
+    end
+    return Obj { pairs: pairs }
+end
+
+pub fn get(o: Obj, key: string) -> string is
+    let mut i: int = 0
+    while i < array_len(o.pairs) is
+        if o.pairs[i].key == key is return o.pairs[i].val end
+        i += 1
+    end
+    return ""
+end
+
+pub fn has(o: Obj, key: string) -> bool is
+    let mut i: int = 0
+    while i < array_len(o.pairs) is
+        if o.pairs[i].key == key is return true end
+        i += 1
+    end
+    return false
+end
+
+pub fn get_str(o: Obj, key: string) -> string is
+    let v: string = get(o, key)
+    if v == "null" is return "" end
+    return v
+end
+
+pub fn get_int(o: Obj, key: string) -> int is
+    let v: string = get(o, key)
+    if v == "" || v == "null" is return 0 end
+    return str_to_int(v)
+end
+
+pub fn get_bool(o: Obj, key: string) -> bool is
+    return get(o, key) == "true"
+end
+
+pub fn get_obj(o: Obj, key: string) -> Obj is
+    return parse_object(get(o, key))
+end
+
+;; Ścieżka z kropek: "choices.0.message.content" (liczba = indeks tablicy). "" gdy czegoś brak.
+pub fn path(json: string, p: string) -> string is
+    let keys: [string] = string_split(p, ".")
+    let mut cur: string = json
+    let mut i: int = 0
+    while i < array_len(keys) is
+        let k: string = keys[i]
+        let t: string = string_trim(cur)
+        let last: bool = i == array_len(keys) - 1
+        if string_starts_with(t, "[") is
+            let list: [string] = items(t)
+            let idx: int = str_to_int(k)
+            if idx < 0 || idx >= array_len(list) is return "" end
+            cur = list[idx]
+        else is
+            let o: Obj = parse_object(t)
+            let mut found: bool = false
+            let mut j: int = 0
+            while j < array_len(o.pairs) && !found is
+                if o.pairs[j].key == k is
+                    found = true
+                    if o.pairs[j].quoted is
+                        if last is return o.pairs[j].val end
+                        return ""
+                    end
+                    cur = o.pairs[j].val
+                end
+                j += 1
+            end
+            if !found is return "" end
+        end
+        i += 1
+    end
+    let r: string = string_trim(cur)
+    if r == "null" is return "" end
+    if string_starts_with(r, "\"") is return unquote(r) end
+    return r
+end
+
+;; `["a", "b"]` -> ["a", "b"]
+pub fn string_array(raw: string) -> [string] is
+    let parts: [string] = items(raw)
+    let mut out: [string] = []
+    let mut i: int = 0
+    while i < array_len(parts) is
+        let v: string = unquote(parts[i])
+        if v != "" is out = array_push(out, v) end
+        i += 1
+    end
+    return out
+end
+
+;; ── Pisanie ──────────────────────────────────────────────────────────────────
+
+;; Treść napisu JSON (bez cudzysłowów). Bajty UTF-8 idą bez zmian.
+pub fn esc(s: string) -> string is
+    let n: int = string_len(s)
+    let mut out: string = ""
+    let mut start: int = 0
+    let mut i: int = 0
+    while i < n is
+        let b: int = byte_at(s, i)
+        if b == 34 || b == 92 || b < 32 is
+            out = out + string_slice(s, start, i)
+            if b == 34 is
+                out = out + "\\\""
+            else if b == 92 is
+                out = out + "\\\\"
+            else if b == 10 is
+                out = out + "\\n"
+            else if b == 13 is
+                out = out + "\\r"
+            else if b == 9 is
+                out = out + "\\t"
+            else is
+                out = out + " "
+            end
+            start = i + 1
+        end
+        i += 1
+    end
+    return out + string_slice(s, start, n)
+end
+
+pub fn q(s: string) -> string is
+    return "\"" + esc(s) + "\""
+end
+
+;; "klucz": "wartość"
+pub fn kv(key: string, val: string) -> string is
+    return q(key) + ":" + q(val)
+end
+
+pub fn kv_raw(key: string, raw: string) -> string is
+    return q(key) + ":" + raw
+end
+
+pub fn kv_int(key: string, n: int) -> string is
+    return q(key) + ":" + to_string(n)
+end
+
+pub fn kv_bool(key: string, b: bool) -> string is
+    return q(key) + ":" + (if b then "true" else "false")
+end
+
+;; Obiekt z gotowych fragmentów `"k":v`.
+pub fn obj(fields: [string]) -> string is
+    return "\{" + util::join(fields, ",") + "}"
+end
+
+pub fn arr(raws: [string]) -> string is
+    return "[" + util::join(raws, ",") + "]"
+end
+
+;; Usuwa ogrodzenie ```json … ``` z odpowiedzi modelu i zwraca pierwszy obiekt/tablicę JSON (lub "").
+pub fn extract(text: string) -> string is
+    let n: int = string_len(text)
+    let mut start: int = -1
+    let mut i: int = 0
+    while i < n && start < 0 is
+        let c: string = string_at(text, i)
+        if c == "{" || c == "[" is start = i end
+        i += 1
+    end
+    if start < 0 is return "" end
+    let open: string = string_at(text, start)
+    let mut depth: int = 0
+    let mut in_str: bool = false
+    let mut j: int = start
+    while j < n is
+        let c: string = string_at(text, j)
+        if in_str is
+            if c == "\\" is
+                j += 1
+            else if c == "\"" is
+                in_str = false
+            end
+        else is
+            if c == "\"" is
+                in_str = true
+            else if c == "{" || c == "[" is
+                depth += 1
+            else if c == "}" || c == "]" is
+                depth -= 1
+                if depth == 0 is
+                    return string_slice(text, start, j + 1)
+                end
+            end
+        end
+        j += 1
+    end
+    return ""
+end

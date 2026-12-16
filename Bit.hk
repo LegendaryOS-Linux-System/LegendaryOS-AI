@@ -1,1 +1,29 @@
+[package]
+-> name        => legendaryos-ai
+-> version     => 1.0.0
+-> description => LegendaryOS AI - desktopowa aplikacja do rozmów z AI (H# + biblioteka gui z HackerScript przez hlib).
+-> authors     => ["LegendaryOS Team"]
+-> license     => GPL-3.0
+-> lang        => h#
 
+[edition]
+-> edition   => 2026
+-> toolchain => 0.9
+
+[layout]
+-> src => src
+
+[default-build]
+-> profile => release
+-> run     => true
+
+[dependencies]
+-> gui => newest
+
+[commands]
+-> check
+--> run => bit check
+--> description => Sprawdź typy we wszystkich modułach
+-> install-local
+--> run => sh scripts/install.sh
+--> description => Zainstaluj zbudowaną aplikację do ~/.local (binarka + wpis .desktop)

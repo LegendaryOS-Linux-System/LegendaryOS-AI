@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=LegendaryOS AI
+Comment=Rozmowy z AI przez oficjalne API
+Exec=legendaryos-ai
+Icon=utilities-terminal
+Terminal=false
+Categories=Utility;Development;

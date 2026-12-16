@@ -1,0 +1,304 @@
+use "hlib -> gui"
+mod util
+mod db
+mod engine
+mod agent
+mod data
+mod state
+mod flow
+mod ui
+mod view
+mod screens_a
+mod screens_b
+mod screens_c
+
+;; ── Szkielet okna i ekran rozmowy ────────────────────────────────────────────
+
+fn nav_item(label: string, screen: string, icon_name: string, cur: string) -> Element is
+    return ui::btn(label, "nav:" + screen, if cur == screen then "nav_on" else "nav", icon_name)
+end
+
+fn sidebar(s: state::St) -> Element is
+    let k: List_Element = List_Element_new()
+    let brand: Element = ui::lbl_size("LegendaryOS AI", "", 19.0, true)
+    ui::set_fg(brand, ui::c_accent())
+    ui::add(k, brand)
+    ui::add(k, ui::caption_el("rozmowy z AI w aplikacji · v" + s.version))
+    ui::add(k, rule())
+    ui::add(k, nav_item("Rozmowa", "chat", "terminal", s.screen))
+    ui::add(k, nav_item("Projekty", "projects", "folder", s.screen))
+    ui::add(k, nav_item("Pamięć", "memory", "star", s.screen))
+    ui::add(k, nav_item("Zadania", "tasks", "check", s.screen))
+    ui::add(k, nav_item("Historia", "history", "clock", s.screen))
+    ui::add(k, nav_item("Połączenia", "engines", "cpu", s.screen))
+    ui::add(k, nav_item("Google", "google", "globe", s.screen))
+    ui::add(k, nav_item("Ustawienia", "settings", "settings", s.screen))
+    ui::add(k, nav_item("Instrukcja", "manual", "info", s.screen))
+    let grow: Element = space()
+    ui::set_h_fill(grow)
+    ui::add(k, grow)
+    ui::add(k, rule())
+    ui::add(k, ui::caption_el(state::cur_engine(s) + " · " + (if state::cur_model(s) == "" then "(brak modelu)" else util::cut(state::cur_model(s), 24))))
+    ui::add(k, ui::caption_el("Projekt: " + util::cut(data::project_name(s.d, s.proj), 22)))
+    if array_len(s.pend) > 0 is
+        ui::add(k, ui::caption_el("⏳ zapytań w toku: " + to_string(array_len(s.pend))))
+    end
+    let col: Element = ui::v_col(k, 4.0)
+    ui::set_pad(col, 12.0)
+    let c: Element = container(col)
+    Element_free(col)
+    Element_set_class(c, "side")
+    ui::set_w_px(c, 210.0)
+    ui::set_h_fill(c)
+    return c
+end
+
+;; ── Wiadomość ────────────────────────────────────────────────────────────────
+
+;; Treść z blokami kodu ``` … ``` (kod w ramce, reszta jako akapity).
+fn body_view(body: string) -> Element is
+    let parts: [string] = string_split(body, "```")
+    let k: List_Element = List_Element_new()
+    let mut i: int = 0
+    while i < array_len(parts) is
+        let p: string = parts[i]
+        if i % 2 == 1 is
+            let nl: int = string_find(p, "\n")
+            let code: string = if nl >= 0 && nl < 20 then string_slice(p, nl + 1, string_len(p)) else p
+            let t: Element = text(string_trim(code))
+            ui::set_size(t, 13.0)
+            ui::set_w_fill(t)
+            let c: Element = container(t)
+            Element_free(t)
+            Element_set_class(c, "code")
+            ui::set_w_fill(c)
+            ui::add(k, c)
+        else if string_trim(p) != "" is
+            ui::add(k, ui::para(string_trim(p), 14.0))
+        end
+        i += 1
+    end
+    let col: Element = ui::v_col(k, 8.0)
+    ui::set_w_fill(col)
+    return col
+end
+
+fn message_view(s: state::St, id: int) -> Element is
+    let r: db::Row = s.d.msgs.rows[db::index_of(s.d.msgs, id)]
+    let mine: bool = r.f[data::M_ROLE] == "user"
+    let on: bool = r.f[data::M_ON] == "1"
+    let who: string = if mine then data::cfg(s.d, "names.user", "Ty") else data::cfg(s.d, "names.ai", "LegendaryOS AI")
+    let k: List_Element = List_Element_new()
+    let h: List_Element = List_Element_new()
+    ui::add(h, view::avatar(data::cfg(s.d, if mine then "avatar.user" else "avatar.ai", ""), who, !mine, 30.0))
+    let name: Element = ui::lbl_size(who, "", 13.0, true)
+    if !mine is ui::set_fg(name, ui::c_accent()) end
+    ui::add(h, name)
+    let meta: string = util::short_ts(r.f[data::M_TS]) + (if mine || r.f[data::M_MODEL] == "" then "" else " · " + r.f[data::M_ENGINE] + "/" + util::cut(r.f[data::M_MODEL], 28)) + (if on then "" else " · poza kontekstem")
+    ui::add(h, ui::caption_el(meta))
+    let sp: Element = space()
+    ui::set_w_fill(sp)
+    ui::add(h, sp)
+    ui::add(h, ui::icon_btn("copy", "copy:" + to_string(id)))
+    ui::add(h, ui::icon_btn(if on then "eye" else "pause", "togmsg:" + to_string(id)))
+    ui::add(h, ui::icon_btn("trash", "delmsg:" + to_string(id)))
+    let hr: Element = ui::v_row(h, 6.0)
+    ui::set_w_fill(hr)
+    ui::set_align(hr, 0, 1)
+    ui::add(k, hr)
+    ui::add(k, body_view(r.f[data::M_TEXT]))
+    let col: Element = ui::v_col(k, 6.0)
+    ui::set_w_fill(col)
+    let c: Element = container(col)
+    Element_free(col)
+    Element_set_class(c, if mine then "mine" else "theirs")
+    ui::set_w_fill(c)
+    return c
+end
+
+fn model_options(s: state::St) -> [string] is
+    let cur: string = state::cur_model(s)
+    let mut out: [string] = []
+    if cur != "" is out = [cur] end
+    let mut i: int = 0
+    while i < array_len(s.models) is
+        if s.models_engine == state::cur_engine(s) && s.models[i] != cur is out = array_push(out, s.models[i]) end
+        i += 1
+    end
+    if array_len(out) == 0 is out = ["(wczytaj modele)"] end
+    return out
+end
+
+fn top_bar(s: state::St) -> Element is
+    let k: List_Element = List_Element_new()
+    ui::add(k, view::pick(data::project_names(s.d), data::project_name(s.d, s.proj), "pick:proj", 170.0))
+    ui::add(k, view::pick(engine::names(), state::cur_engine(s), "pick:engine", 150.0))
+    let m: [string] = model_options(s)
+    let mp: Element = view::pick(m, if state::cur_model(s) == "" then m[0] else state::cur_model(s), "pick:model", 230.0)
+    ui::add(k, mp)
+    ui::add(k, ui::icon_btn("refresh-cw", "models:refresh"))
+    let sp: Element = space()
+    ui::set_w_fill(sp)
+    ui::add(k, sp)
+    ui::add(k, view::danger_btn(s, "Wyczyść", "chat:clear", "trash"))
+    let r: Element = ui::v_row(k, 8.0)
+    ui::set_w_fill(r)
+    ui::set_align(r, 0, 1)
+    return r
+end
+
+fn switches(s: state::St) -> Element is
+    let k: List_Element = List_Element_new()
+    ui::add(k, view::tog("Pamięć", "tg:memory.enabled", data::cfg_on(s.d, "memory.enabled", true)))
+    ui::add(k, view::tog("Dokumenty (RAG)", "tg:rag.enabled", data::cfg_on(s.d, "rag.enabled", true)))
+    ui::add(k, view::tog("Działania AI", "tg:agent.enabled", data::cfg_on(s.d, "agent.enabled", true)))
+    ui::add(k, view::tog("Auto-pamięć", "tg:learn.auto", data::cfg_on(s.d, "learn.auto", false)))
+    let r: Element = ui::v_row(k, 14.0)
+    ui::set_w_fill(r)
+    return r
+end
+
+fn actions_panel(s: state::St) -> Element is
+    let k: List_Element = List_Element_new()
+    ui::add(k, ui::lbl_size("Propozycje AI do zatwierdzenia (" + to_string(array_len(s.actions)) + ")", "", 14.0, true))
+    let mut i: int = 0
+    while i < array_len(s.actions) is
+        let l: Element = ui::para(s.actions[i].label, 13.0)
+        let ok: Element = ui::btn("Zatwierdź", "act_ok:" + to_string(i), "primary", "check")
+        let no: Element = ui::btn("Odrzuć", "act_no:" + to_string(i), "ghost", "x")
+        let b: Element = view::row2(ok, no, 6.0)
+        ui::add(k, view::line(l, b))
+        i += 1
+    end
+    if array_len(s.actions) > 1 is
+        ui::add(k, view::row2(ui::btn("Zatwierdź wszystkie", "act_all", "chip", ""), ui::btn("Odrzuć wszystkie", "act_clear", "chip", ""), 8.0))
+    end
+    let col: Element = ui::v_col(k, 6.0)
+    ui::set_w_fill(col)
+    let c: Element = container(col)
+    Element_free(col)
+    Element_set_class(c, "card")
+    ui::set_bg(c, util::rgba(255, 159, 28, 30))
+    ui::set_pad(c, 12.0)
+    ui::set_w_fill(c)
+    return c
+end
+
+fn composer(s: state::St) -> Element is
+    let k: List_Element = List_Element_new()
+    let inp: Element = text_input("Napisz do AI… (Enter wysyła)", state::form_get(s, "composer"))
+    Element_set_id(inp, "composer")
+    Element_set_msg(inp, "composer")
+    Element_set_msg2(inp, "send")
+    ui::set_w_fill(inp)
+    ui::add(k, inp)
+    if flow::busy_chat(s) is
+        ui::add(k, ui::btn("Stop", "stop", "danger", "x"))
+    else is
+        ui::add(k, ui::btn("Wyślij", "send", "primary", "arrow-up"))
+    end
+    ui::add(k, ui::icon_btn("refresh-cw", "retry"))
+    let r: Element = ui::v_row(k, 8.0)
+    ui::set_w_fill(r)
+    ui::set_align(r, 0, 1)
+    return r
+end
+
+fn chat(s: state::St) -> Element is
+    let k: List_Element = List_Element_new()
+    ui::add(k, top_bar(s))
+    ui::add(k, switches(s))
+    let ids: [int] = data::msg_ids(s.d, s.proj, false)
+    let n: int = array_len(ids)
+    let first: int = if n > s.chat_limit then n - s.chat_limit else 0
+    let m: List_Element = List_Element_new()
+    if first > 0 is
+        ui::add(m, ui::btn("Starsze wiadomości (" + to_string(first) + ")", "chat:more", "chip", "arrow-up"))
+    end
+    if n == 0 is
+        ui::add(m, view::empty("Brak wiadomości w projekcie „" + data::project_name(s.d, s.proj) + "”. Wybierz silnik i model u góry (zakładka Połączenia pomoże w konfiguracji) i napisz pierwszą wiadomość."))
+    end
+    let mut i: int = first
+    while i < n is
+        ui::add(m, message_view(s, ids[i]))
+        i += 1
+    end
+    if flow::busy_chat(s) is ui::add(m, ui::muted(s.status)) end
+    let mc: Element = ui::v_col(m, 10.0)
+    ui::set_w_fill(mc)
+    ui::set_pad(mc, 4.0)
+    let sc: Element = scrollable(mc)
+    Element_free(mc)
+    Element_set_id(sc, "chat")
+    ui::set_w_fill(sc)
+    ui::set_h_fill(sc)
+    ui::add(k, sc)
+    if array_len(s.actions) > 0 is ui::add(k, actions_panel(s)) end
+    if !flow::busy_chat(s) && s.status != "" is ui::add(k, ui::note(s.status, ui::c_bad())) end
+    ui::add(k, composer(s))
+    let col: Element = ui::v_col(k, 10.0)
+    ui::set_pad(col, 16.0)
+    ui::set_w_fill(col)
+    ui::set_h_fill(col)
+    return col
+end
+
+;; ── Okno ─────────────────────────────────────────────────────────────────────
+
+pub fn build(app: App, s: state::St) -> Element is
+    s.dirty = false
+    let mut content: Element = chat(s)
+    if s.screen == "projects" is
+        Element_free(content)
+        content = screens_a::projects(s)
+    else if s.screen == "memory" is
+        Element_free(content)
+        content = screens_a::memory(s)
+    else if s.screen == "tasks" is
+        Element_free(content)
+        content = screens_a::tasks(s)
+    else if s.screen == "google" is
+        Element_free(content)
+        content = screens_c::google(s)
+    else if s.screen == "history" is
+        Element_free(content)
+        content = screens_b::history(s)
+    else if s.screen == "engines" is
+        Element_free(content)
+        content = screens_b::engines(s)
+    else if s.screen == "settings" is
+        Element_free(content)
+        content = screens_b::settings(s)
+    else if s.screen == "manual" is
+        Element_free(content)
+        content = screens_b::guide(s)
+    end
+    ui::set_w_fill(content)
+    ui::set_h_fill(content)
+    let k: List_Element = List_Element_new()
+    ui::add(k, content)
+    if s.toast != "" is
+        let t: Element = ui::note(s.toast, if s.toast_bad then ui::c_bad() else ui::c_ok())
+        let box: Element = container(t)
+        Element_free(t)
+        ui::set_pad_xy(box, 16.0, 6.0)
+        ui::set_w_fill(box)
+        ui::add(k, box)
+    end
+    let main: Element = ui::v_col(k, 0.0)
+    ui::set_w_fill(main)
+    ui::set_h_fill(main)
+    let all: List_Element = List_Element_new()
+    ui::add(all, sidebar(s))
+    ui::add(all, main)
+    let root: Element = ui::v_row(all, 0.0)
+    ui::set_w_fill(root)
+    ui::set_h_fill(root)
+    return root
+end
+
+;; Który przewijany obszar obsługuje klawisze PageUp/PageDown na danym ekranie.
+pub fn scroll_target(s: state::St) -> string is
+    if s.screen == "chat" is return "chat" end
+    return s.screen
+end

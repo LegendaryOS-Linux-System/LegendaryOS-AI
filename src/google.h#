@@ -1,0 +1,363 @@
+use "hlib -> gui"
+mod util
+mod jx
+mod db
+mod data
+mod state
+
+;; ── Integracja z Google (oficjalny OAuth 2.0 dla aplikacji instalowanych) ────
+;; Logowanie: przeglądarka otwiera stronę zgody Google (z PKCE), po zgodzie przekierowuje na 127.0.0.1 - strona się
+;; nie wczyta, ale adres w pasku zawiera `code=`; wklejasz go w aplikacji. Własne dane OAuth (Client ID i Secret typu
+;; „Aplikacja na komputer”) tworzysz w Google Cloud Console. Zakresy tylko do odczytu: Dysk i Gmail.
+;; Tokeny trzymane są w pamięci (refresh token razem z kluczami API: dysk tylko po włączeniu „Zapamiętaj klucze”).
+
+const AUTH_URL: string = "https://accounts.google.com/o/oauth2/v2/auth"
+const TOKEN_URL: string = "https://oauth2.googleapis.com/token"
+const REVOKE_URL: string = "https://oauth2.googleapis.com/revoke"
+const REDIRECT: string = "http://127.0.0.1:8765"
+const SCOPES: string = "openid email https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/gmail.readonly"
+const MAX_FILE: int = 3000000
+
+pub fn enc(s: string) -> string is
+    let hex: string = "0123456789ABCDEF"
+    let mut out: string = ""
+    let mut i: int = 0
+    while i < string_len(s) is
+        let b: int = byte_at(s, i)
+        if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46 || b == 95 || b == 126 is
+            out = out + string_slice(s, i, i + 1)
+        else is
+            out = out + "%" + string_at(hex, b / 16) + string_at(hex, b % 16)
+        end
+        i += 1
+    end
+    return out
+end
+
+fn hexval(c: string) -> int is
+    let h: string = "0123456789abcdef"
+    return string_find(h, string_lower(c))
+end
+
+pub fn dec(s: string) -> string is
+    let mut out: string = ""
+    let mut i: int = 0
+    while i < string_len(s) is
+        let c: string = string_at(s, i)
+        if c == "%" && i + 2 < string_len(s) && hexval(string_at(s, i + 1)) >= 0 && hexval(string_at(s, i + 2)) >= 0 is
+            out = out + __builtin_char_code_to_str(hexval(string_at(s, i + 1)) * 16 + hexval(string_at(s, i + 2)))
+            i += 3
+        else is
+            out = out + c
+            i += 1
+        end
+    end
+    return out
+end
+
+;; Wyciąga kod z wklejonego adresu (`...?code=XYZ&scope=...`) albo przyjmuje sam kod.
+pub fn code_from(input: string) -> string is
+    let t: string = string_trim(input)
+    let at: int = string_find(t, "code=")
+    if at < 0 is return dec(t) end
+    let rest: string = string_slice(t, at + 5, string_len(t))
+    let amp: int = string_find(rest, "&")
+    let raw: string = if amp >= 0 then string_slice(rest, 0, amp) else rest
+    return dec(raw)
+end
+
+pub fn auth_url(client_id: string, challenge: string) -> string is
+    return AUTH_URL + "?client_id=" + enc(client_id) + "&redirect_uri=" + enc(REDIRECT) + "&response_type=code&scope=" + enc(SCOPES) + "&access_type=offline&prompt=consent&code_challenge=" + challenge + "&code_challenge_method=S256"
+end
+
+pub fn has_client(s: state::St) -> bool is
+    return state::key_get(s, "google:id") != "" && state::key_get(s, "google:secret") != ""
+end
+
+pub fn logged_in(s: state::St) -> bool is
+    return state::key_get(s, "google:refresh") != ""
+end
+
+fn tmp_file(s: state::St, name: string, body: string) -> string is
+    db::ensure_dirs()
+    let dir: string = db::data_dir() + "/tmp"
+    util::run("mkdir -p " + util::sq(dir) + " && chmod 700 " + util::sq(dir))
+    let f: string = dir + "/" + name
+    file_write(f, body)
+    util::run("chmod 600 " + util::sq(f))
+    s.g_tmp = array_push(s.g_tmp, f)
+    return f
+end
+
+fn clean_tmp(s: state::St) is
+    let mut i: int = 0
+    while i < array_len(s.g_tmp) is
+        util::run("rm -f " + util::sq(s.g_tmp[i]))
+        i += 1
+    end
+    s.g_tmp = []
+end
+
+fn run_task(app: App, s: state::St, tag: string, prog: string, argv: [string]) is
+    let args: List_Str = List_Str_new()
+    let mut i: int = 0
+    while i < array_len(argv) is
+        List_Str_push(args, argv[i])
+        i += 1
+    end
+    App_task_run(app, "gg|" + tag + "|" + to_string(state::next_seq(s)), prog, args)
+    List_Str_free(args)
+    s.g_busy = true
+    s.dirty = true
+end
+
+fn post_form(app: App, s: state::St, tag: string, url: string, body: string) is
+    let f: string = tmp_file(s, "g" + to_string(s.seq) + ".form", body)
+    run_task(app, s, tag, "curl", ["-sS", "--max-time", "30", "--data", "@" + f, url])
+end
+
+fn auth_header(s: state::St) -> string is
+    return tmp_file(s, "g" + to_string(s.seq) + ".hdr", "Authorization: Bearer " + s.g_access + "\n")
+end
+
+fn safe_id(id: string) -> bool is
+    if id == "" || string_len(id) > 200 is return false end
+    let mut i: int = 0
+    while i < string_len(id) is
+        let b: int = byte_at(id, i)
+        if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95) is return false end
+        i += 1
+    end
+    return true
+end
+
+;; ── Logowanie ────────────────────────────────────────────────────────────────
+
+pub fn start_login(s: state::St) is
+    if !has_client(s) is
+        s.g_note = "Najpierw wpisz Client ID i Client Secret."
+        return
+    end
+    let v: string = string_trim(util::capture("openssl rand -hex 32 2>/dev/null"))
+    if string_len(v) < 32 is
+        s.g_note = "Brak polecenia `openssl` (potrzebne do bezpiecznego logowania PKCE)."
+        return
+    end
+    s.g_verifier = v
+    let ch: string = string_trim(util::capture("printf %s " + util::sq(v) + " | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '='"))
+    let url: string = auth_url(state::key_get(s, "google:id"), ch)
+    util::run("(xdg-open " + util::sq(url) + " >/dev/null 2>&1 || true) &")
+    s.g_note = "Otwarto przeglądarkę. Po zgodzie skopiuj cały adres strony, która się nie wczyta (127.0.0.1:8765/?code=…), i wklej poniżej."
+    s.dirty = true
+end
+
+pub fn finish_login(app: App, s: state::St, pasted: string) is
+    let code: string = code_from(pasted)
+    if code == "" || s.g_verifier == "" is
+        s.g_note = "Najpierw kliknij „Zaloguj”, potem wklej adres lub kod."
+        return
+    end
+    let body: string = "grant_type=authorization_code&code=" + enc(code) + "&client_id=" + enc(state::key_get(s, "google:id")) + "&client_secret=" + enc(state::key_get(s, "google:secret")) + "&redirect_uri=" + enc(REDIRECT) + "&code_verifier=" + enc(s.g_verifier)
+    s.g_note = "Wymieniam kod na token…"
+    post_form(app, s, "token", TOKEN_URL, body)
+end
+
+pub fn logout(app: App, s: state::St) is
+    let rt: string = state::key_get(s, "google:refresh")
+    if rt != "" && !s.g_busy is
+        post_form(app, s, "revoke", REVOKE_URL, "token=" + enc(rt))
+    end
+    state::key_set(s, "google:refresh", "")
+    s.g_access = ""
+    s.g_exp = 0
+    s.g_email = ""
+    s.g_ids = []
+    s.g_names = []
+    s.g_mimes = []
+    s.g_mail = []
+    s.g_mail_text = ""
+    s.g_note = "Wylogowano z Google."
+end
+
+;; ── Operacje ─────────────────────────────────────────────────────────────────
+
+fn do_op(app: App, s: state::St, op: string) is
+    if op == "drive" is
+        let hdr: string = auth_header(s)
+        run_task(app, s, "drive", "curl", ["-sS", "--max-time", "30", "-H", "@" + hdr, "https://www.googleapis.com/drive/v3/files?pageSize=30&orderBy=modifiedTime%20desc&q=trashed%3Dfalse&fields=files(id%2Cname%2CmimeType)"])
+    else if op == "userinfo" is
+        let hdr: string = auth_header(s)
+        run_task(app, s, "userinfo", "curl", ["-sS", "--max-time", "20", "-H", "@" + hdr, "https://openidconnect.googleapis.com/v1/userinfo"])
+    else if op == "mail" is
+        let hdr: string = auth_header(s)
+        let script: string = "hdr=\"$1\"; ids=$(curl -sS --max-time 30 -H @\"$hdr\" 'https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=10&q=in%3Ainbox' | grep -o '\"id\": *\"[A-Za-z0-9]*\"' | head -n 10 | cut -d'\"' -f4); for i in $ids; do curl -sS --max-time 20 -H @\"$hdr\" \"https://gmail.googleapis.com/gmail/v1/users/me/messages/$i?format=metadata&metadataHeaders=Subject&metadataHeaders=From&metadataHeaders=Date\" | tr -d '\\n'; echo; done"
+        run_task(app, s, "mail", "sh", ["-c", script, "sh", hdr])
+    else if string_starts_with(op, "import:") is
+        let i: int = util::str_to_int_or(string_slice(op, 7, string_len(op)), -1)
+        if i < 0 || i >= array_len(s.g_ids) || !safe_id(s.g_ids[i]) is
+            s.g_note = "Nieprawidłowy plik."
+            return
+        end
+        let mime: string = s.g_mimes[i]
+        let hdr: string = auth_header(s)
+        let base: string = "https://www.googleapis.com/drive/v3/files/" + s.g_ids[i]
+        let mut url: string = ""
+        if mime == "application/vnd.google-apps.spreadsheet" is
+            url = base + "/export?mimeType=text%2Fcsv"
+        else if string_starts_with(mime, "application/vnd.google-apps.") is
+            url = base + "/export?mimeType=text%2Fplain"
+        else if string_starts_with(mime, "text/") || mime == "application/json" is
+            url = base + "?alt=media"
+        else is
+            s.g_note = "Ten typ pliku (" + mime + ") nie jest obsługiwany - tylko dokumenty Google i pliki tekstowe."
+            return
+        end
+        s.g_note = "Pobieram: " + s.g_names[i]
+        run_task(app, s, "import|" + to_string(i), "curl", ["-sS", "--max-time", "60", "--max-filesize", to_string(MAX_FILE), "-H", "@" + hdr, url])
+    end
+end
+
+;; Wykonuje operację, odświeżając token, jeśli trzeba.
+pub fn request(app: App, s: state::St, op: string) is
+    if s.g_busy is return end
+    if !logged_in(s) is
+        s.g_note = "Najpierw zaloguj się do Google."
+        return
+    end
+    if s.g_access != "" && util::epoch() < s.g_exp - 60 is
+        do_op(app, s, op)
+        return
+    end
+    s.g_op = op
+    let body: string = "grant_type=refresh_token&refresh_token=" + enc(state::key_get(s, "google:refresh")) + "&client_id=" + enc(state::key_get(s, "google:id")) + "&client_secret=" + enc(state::key_get(s, "google:secret"))
+    post_form(app, s, "refresh", TOKEN_URL, body)
+end
+
+fn api_problem(out: string) -> string is
+    let m: string = jx::path(out, "error.message")
+    if m != "" is return m end
+    let e: string = jx::path(out, "error_description")
+    if e != "" is return e end
+    let e2: string = jx::path(out, "error")
+    if e2 != "" && !string_starts_with(e2, "{") is return e2 end
+    return ""
+end
+
+fn header_of(msg: string, name: string) -> string is
+    let hs: [string] = jx::items(jx::path(msg, "payload.headers"))
+    let mut i: int = 0
+    while i < array_len(hs) is
+        if string_lower(jx::path(hs[i], "name")) == string_lower(name) is return jx::path(hs[i], "value") end
+        i += 1
+    end
+    return ""
+end
+
+;; Wynik zadania "gg|<tag>[|arg]|<seq>". Zwraca true, gdy trzeba przebudować okno.
+pub fn on_result(app: App, s: state::St, id: string, out: string, err: string, code: int) is
+    let parts: [string] = string_split(id, "|")
+    if array_len(parts) < 3 is return end
+    let tag: string = parts[1]
+    s.g_busy = false
+    clean_tmp(s)
+    s.dirty = true
+    if tag == "revoke" is return end
+    if code != 0 is
+        s.g_note = "Błąd połączenia z Google (curl " + to_string(code) + "): " + util::cut(string_trim(err), 200)
+        s.g_op = ""
+        return
+    end
+    if tag == "token" || tag == "refresh" is
+        let at: string = jx::path(out, "access_token")
+        if at == "" is
+            let p: string = api_problem(out)
+            s.g_note = "Google odmówiło: " + (if p == "" then "pusta odpowiedź" else p)
+            if tag == "refresh" && string_contains(p, "invalid_grant") is state::key_set(s, "google:refresh", "") end
+            s.g_op = ""
+            return
+        end
+        s.g_access = at
+        s.g_exp = util::epoch() + util::str_to_int_or(jx::path(out, "expires_in"), 3600)
+        let rt: string = jx::path(out, "refresh_token")
+        if rt != "" is state::key_set(s, "google:refresh", rt) end
+        s.g_verifier = ""
+        if tag == "token" is
+            s.g_note = "Zalogowano."
+            do_op(app, s, "userinfo")
+        else is
+            let op: string = s.g_op
+            s.g_op = ""
+            if op != "" is do_op(app, s, op) end
+        end
+        return
+    end
+    let p: string = api_problem(out)
+    if p != "" && !(tag == "mail") is
+        s.g_note = "Google: " + p
+        if string_contains(p, "Invalid Credentials") || string_contains(p, "invalid authentication") is s.g_access = "" end
+        return
+    end
+    if tag == "userinfo" is
+        s.g_email = jx::path(out, "email")
+        s.g_note = if s.g_email == "" then "Zalogowano." else "Zalogowano jako " + s.g_email
+    else if tag == "drive" is
+        let fs: [string] = jx::items(jx::path(out, "files"))
+        s.g_ids = []
+        s.g_names = []
+        s.g_mimes = []
+        let mut i: int = 0
+        while i < array_len(fs) is
+            s.g_ids = array_push(s.g_ids, jx::path(fs[i], "id"))
+            s.g_names = array_push(s.g_names, jx::path(fs[i], "name"))
+            s.g_mimes = array_push(s.g_mimes, jx::path(fs[i], "mimeType"))
+            i += 1
+        end
+        s.g_note = "Pliki na Dysku: " + to_string(array_len(fs))
+    else if tag == "import" is
+        let i: int = util::str_to_int_or(parts[2], -1)
+        if i < 0 || i >= array_len(s.g_names) is return end
+        if string_trim(out) == "" is
+            s.g_note = "Plik jest pusty albo za duży (limit 3 MB)."
+            return
+        end
+        let name: string = "Dysk Google: " + s.g_names[i]
+        if data::add_rag(s.d, s.proj, name, out) > 0 is
+            s.g_note = "Dodano do dokumentów projektu „" + data::project_name(s.d, s.proj) + "”: " + s.g_names[i]
+        else is
+            s.g_note = "Nie udało się dodać dokumentu."
+        end
+    else if tag == "mail" is
+        let lines: [string] = string_split(out, "\n")
+        s.g_mail = []
+        let mut text: string = ""
+        let mut i: int = 0
+        while i < array_len(lines) is
+            if string_starts_with(string_trim(lines[i]), "{") is
+                let subj: string = header_of(lines[i], "Subject")
+                let from: string = header_of(lines[i], "From")
+                let date: string = header_of(lines[i], "Date")
+                let snip: string = jx::path(lines[i], "snippet")
+                s.g_mail = array_push(s.g_mail, util::cut(from, 40) + " - " + util::cut(subj, 80))
+                text = text + "Od: " + from + "\nData: " + date + "\nTemat: " + subj + "\n" + snip + "\n\n"
+            end
+            i += 1
+        end
+        s.g_mail_text = text
+        if array_len(s.g_mail) == 0 is
+            let pr: string = api_problem(out)
+            s.g_note = if pr != "" then "Gmail: " + pr else "Brak listów w skrzynce odbiorczej (albo brak zgody na Gmail)."
+        else is
+            s.g_note = "Pobrano listów: " + to_string(array_len(s.g_mail))
+        end
+    end
+end
+
+pub fn mail_to_rag(s: state::St) is
+    if s.g_mail_text == "" is
+        s.g_note = "Najpierw pobierz listy."
+        return
+    end
+    if data::add_rag(s.d, s.proj, "Gmail: skrzynka odbiorcza " + util::now_iso(), s.g_mail_text) > 0 is
+        s.g_note = "Dodano listy jako dokument projektu „" + data::project_name(s.d, s.proj) + "”."
+    end
+end

@@ -1,0 +1,295 @@
+use "hlib -> gui"
+mod util
+
+;; ── Klocki interfejsu LegendaryOS AI ─────────────────────────────────────────
+;; Wszystko woła bibliotekę gui przez hlib (`text`, `row`, `Element_set_class`, `Style_set_*` ...). Biblioteka
+;; wymaga od wołającego pilnowania własności: wywołanie, które bierze wartość, klonuje ją, a uchwyt przekazany
+;; zostaje u nas i trzeba go zwolnić. Dlatego `add` / `v_row` / `v_col` zwalniają to, co zużyły, a style ustawia
+;; się w miejscu przez akcesory Style. (Wzorzec z aplikacji desktopowej bit.io, Apache-2.0.)
+
+pub fn c_ok() -> int is
+    return util::rgb(34, 160, 90)
+end
+
+pub fn c_warn() -> int is
+    return util::rgb(217, 119, 6)
+end
+
+pub fn c_bad() -> int is
+    return util::rgb(220, 60, 60)
+end
+
+pub fn c_accent() -> int is
+    return util::rgb(255, 159, 28)
+end
+
+fn css_rule(sel: string, body: string) -> string is
+    return sel + " " + "\{" + " " + body + " " + "}" + "\n"
+end
+
+pub fn css() -> string is
+    ;; Bez box-shadow: gui rysuje programowo, a rozmyty cień przemalowuje się przy każdym najechaniu.
+    let mut c: string = ""
+    c = c + css_rule("button.primary", "background: linear-gradient(90deg, #ff9f1c, #e63946); color: #ffffff; border-radius: 10px;")
+    c = c + css_rule("button.danger", "background: rgba(220,60,60,0.85); color: #ffffff; border-radius: 10px;")
+    c = c + css_rule("button.nav", "background: rgba(0,0,0,0); border-width: 0px; border-radius: 10px; padding: 10px 14px;")
+    c = c + css_rule("button.nav_on", "background: rgba(255,159,28,0.22); border-width: 0px; border-radius: 10px; padding: 10px 14px;")
+    c = c + css_rule("button.chip", "border-radius: 999px; padding: 5px 13px; font-size: 13px;")
+    c = c + css_rule("button.chip_on", "background: linear-gradient(90deg, #ff9f1c, #e63946); color: #ffffff; border-width: 0px; border-radius: 999px; padding: 5px 13px; font-size: 13px;")
+    c = c + css_rule("button.row", "border-radius: 8px; padding: 6px 10px; background: rgba(0,0,0,0); border-width: 0px; font-weight: 400;")
+    c = c + css_rule("button.row:hover", "background: rgba(255,159,28,0.16);")
+    c = c + css_rule("button.row_on", "border-radius: 8px; padding: 6px 10px; background: rgba(255,159,28,0.28); border-width: 0px;")
+    c = c + css_rule("container.card", "border-radius: 14px;")
+    c = c + css_rule("container.code", "background: rgba(127,127,127,0.14); border-radius: 10px; padding: 12px;")
+    c = c + css_rule("container.mine", "background: rgba(255,159,28,0.14); border-radius: 12px; padding: 10px 14px;")
+    c = c + css_rule("container.theirs", "background: rgba(127,127,127,0.10); border-radius: 12px; padding: 10px 14px;")
+    c = c + css_rule("container.side", "background: rgba(127,127,127,0.09);")
+    c = c + css_rule("container.pill", "border-radius: 999px; padding: 2px 10px;")
+    c = c + css_rule("container.bar", "background: rgba(127,127,127,0.10);")
+    return c
+end
+
+
+;; ── Ownership helpers ────────────────────────────────────────────────────────
+
+;; Pushes a clone of `e` into `kids` and frees `e`.
+pub fn add(kids: List_Element, e: Element) is
+    List_Element_push(kids, e)
+    Element_free(e)
+end
+
+fn gap_of(e: Element, g: f64) is
+    if g > 0.0 is Style_set_gap(Element_get_st(e), g) end
+end
+
+;; row / column from a list of children; the list is freed.
+pub fn v_row(kids: List_Element, gap: f64) -> Element is
+    let e: Element = row(kids)
+    List_Element_free(kids)
+    gap_of(e, gap)
+    return e
+end
+
+pub fn v_col(kids: List_Element, gap: f64) -> Element is
+    let e: Element = column(kids)
+    List_Element_free(kids)
+    gap_of(e, gap)
+    return e
+end
+
+pub fn v_stack(kids: List_Element) -> Element is
+    let e: Element = stack(kids)
+    List_Element_free(kids)
+    return e
+end
+
+;; ── In-place style (Style accessors of the element's own Style) ──────────────
+
+pub fn set_pad(e: Element, p: f64) is
+    let st: Style = Element_get_st(e)
+    Style_set_pt(st, p)
+    Style_set_pr(st, p)
+    Style_set_pb(st, p)
+    Style_set_pl(st, p)
+end
+
+pub fn set_pad_xy(e: Element, x: f64, y: f64) is
+    let st: Style = Element_get_st(e)
+    Style_set_pt(st, y)
+    Style_set_pb(st, y)
+    Style_set_pl(st, x)
+    Style_set_pr(st, x)
+end
+
+pub fn set_pad4(e: Element, t: f64, r: f64, b: f64, l: f64) is
+    let st: Style = Element_get_st(e)
+    Style_set_pt(st, t)
+    Style_set_pr(st, r)
+    Style_set_pb(st, b)
+    Style_set_pl(st, l)
+end
+
+pub fn set_w_fill(e: Element) is
+    let l: Length = fill()
+    Style_set_w(Element_get_st(e), l)
+    Length_free(l)
+end
+
+pub fn set_h_fill(e: Element) is
+    let l: Length = fill()
+    Style_set_h(Element_get_st(e), l)
+    Length_free(l)
+end
+
+pub fn set_w_px(e: Element, w: f64) is
+    let l: Length = fixed(w)
+    Style_set_w(Element_get_st(e), l)
+    Length_free(l)
+end
+
+pub fn set_h_px(e: Element, h: f64) is
+    let l: Length = fixed(h)
+    Style_set_h(Element_get_st(e), l)
+    Length_free(l)
+end
+
+pub fn set_w_portion(e: Element, n: f64) is
+    let l: Length = portion(n)
+    Style_set_w(Element_get_st(e), l)
+    Length_free(l)
+end
+
+pub fn set_max_w(e: Element, w: f64) is
+    Style_set_max_w(Element_get_st(e), w)
+end
+
+pub fn set_bg(e: Element, c: int) is
+    Style_set_bg(Element_get_st(e), c)
+end
+
+pub fn set_fg(e: Element, c: int) is
+    Style_set_fg(Element_get_st(e), c)
+end
+
+pub fn set_size(e: Element, s: f64) is
+    Style_set_size(Element_get_st(e), s)
+end
+
+pub fn set_bold(e: Element) is
+    Style_set_weight(Element_get_st(e), 1)
+end
+
+pub fn set_radius(e: Element, r: f64) is
+    Style_set_radius(Element_get_st(e), r)
+end
+
+pub fn set_border(e: Element, w: f64, c: int) is
+    let st: Style = Element_get_st(e)
+    Style_set_bw(st, w)
+    Style_set_bc(st, c)
+end
+
+;; ax / ay: 0 start, 1 centre, 2 end
+pub fn set_align(e: Element, ax: int, ay: int) is
+    let st: Style = Element_get_st(e)
+    Style_set_ax(st, ax)
+    Style_set_ay(st, ay)
+end
+
+pub fn set_no_wrap(e: Element) is
+    Style_set_wrap(Element_get_st(e), 0)
+end
+
+pub fn set_clip(e: Element) is
+    Style_set_clip(Element_get_st(e), 1)
+end
+
+;; ── Text ─────────────────────────────────────────────────────────────────────
+
+pub fn lbl(s: string, class: string) -> Element is
+    let e: Element = text(s)
+    if class != "" is Element_set_class(e, class) end
+    return e
+end
+
+pub fn lbl_size(s: string, class: string, size: f64, bold: bool) -> Element is
+    let e: Element = lbl(s, class)
+    set_size(e, size)
+    if bold is set_bold(e) end
+    return e
+end
+
+pub fn title(s: string) -> Element is
+    return lbl(s, "heading")
+end
+
+pub fn muted(s: string) -> Element is
+    return lbl(s, "muted")
+end
+
+pub fn caption_el(s: string) -> Element is
+    return lbl(s, "caption")
+end
+
+;; Wrapping text that fills the width it is given.
+pub fn para(s: string, size: f64) -> Element is
+    let e: Element = text(s)
+    set_size(e, size)
+    set_w_fill(e)
+    return e
+end
+
+;; ── Small components ─────────────────────────────────────────────────────────
+
+pub fn pill(label: string, color: int) -> Element is
+    let t: Element = text(label)
+    set_size(t, 12.0)
+    set_bold(t)
+    set_fg(t, color)
+    set_no_wrap(t)
+    let c: Element = container(t)
+    Element_free(t)
+    Element_set_class(c, "pill")
+    set_bg(c, util::rgba(127, 127, 127, 40))
+    return c
+end
+
+;; A text button: message `id`, style class (primary | ghost | chip | chip_on | nav | nav_on | ""), optional icon.
+pub fn btn(label: string, id: string, class: string, icon_name: string) -> Element is
+    let b: Element = button(label)
+    Element_set_msg(b, id)
+    if class != "" is Element_set_class(b, class) end
+    if icon_name != "" is Element_set_text2(b, icon_name) end
+    return b
+end
+
+pub fn icon_btn(icon_name: string, id: string) -> Element is
+    let b: Element = button("")
+    Element_set_msg(b, id)
+    Element_set_class(b, "ghost icon")
+    Element_set_text2(b, icon_name)
+    return b
+end
+
+;; Label + value on one line (value muted).
+pub fn kv(label: string, value: string) -> Element is
+    let r: List_Element = List_Element_new()
+    let a: Element = muted(label)
+    set_w_px(a, 96.0)
+    add(r, a)
+    let b: Element = text(value)
+    set_w_fill(b)
+    add(r, b)
+    return v_row(r, 8.0)
+end
+
+;; A framed block with a heading.
+pub fn panel(heading_text: string, body: Element) -> Element is
+    let k: List_Element = List_Element_new()
+    let h: Element = lbl_size(heading_text, "", 15.0, true)
+    add(k, h)
+    add(k, body)
+    let col: Element = v_col(k, 10.0)
+    let c: Element = container(col)
+    Element_free(col)
+    Element_set_class(c, "card")
+    set_w_fill(c)
+    return c
+end
+
+;; A message box: a coloured line of text on a tinted background.
+pub fn note(s: string, color: int) -> Element is
+    let t: Element = text(s)
+    set_size(t, 13.0)
+    set_fg(t, color)
+    set_w_fill(t)
+    let c: Element = container(t)
+    Element_free(t)
+    set_bg(c, (color / 256) * 256 + 28)
+    set_radius(c, 8.0)
+    set_pad_xy(c, 12.0, 8.0)
+    set_w_fill(c)
+    return c
+end
+
+;; ── Markdown ─────────────────────────────────────────────────────────────────
